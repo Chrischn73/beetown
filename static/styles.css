@@ -66,7 +66,8 @@ body{
   background:var(--comb); color:#fff;
   padding:calc(.7rem + var(--safe-top)) 1rem .7rem;
 }
-.topbar h1{font-size:1.15rem; font-weight:650; margin:0; letter-spacing:.2px}
+.topbar h1{font-size:1.15rem; font-weight:650; margin:0; letter-spacing:.2px;
+  min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .back{background:none; border:0; color:#fff; font-size:1.9rem; line-height:1;
   width:2rem; height:2rem; margin:-.3rem .1rem -.3rem -.4rem; cursor:pointer}
 
@@ -813,6 +814,8 @@ li.card.dragging{opacity:.4;border:2px dashed var(--honey)}
   white-space: nowrap;
   align-self: center;
 }
+/* Schmale Handys: lange Titel (z. B. Fütterungsvorschlag) schoben das Datum aus dem Bild */
+@media (max-width:400px){ .back:not([hidden]) ~ .app-version-tag{ display:none } }
 
 /* ---------- v1.9.25 – Eintrag-Labels wie section-h ---------- */
 .lbl {

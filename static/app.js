@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.62';
+const APP_VERSION = 'v2.9.63';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -72,6 +72,7 @@ async function loadSettings() {
     window._kaefigungFreiShowDays = parseInt(s.kaefigungFreiShowDays) || 60;
     window._oxalBlockShowDays = parseInt(s.oxalBlockShowDays) || 40;
     window._btnPrimaryColor = s.btnPrimaryColor || '';
+    window._betriebsname = s.betriebsname;
     window._btnGhostColor = s.btnGhostColor || '';
     applyButtonTheme();
   } catch(_) {}
@@ -196,33 +197,69 @@ function _beeBusy(on) {
 }
 
 /* ---------- API-Schicht ---------- */
+/* Zeitlimits: Haengt die Verbindung (Funkloch am Stand, VPN weg), soll die App das
+   melden statt ewig zu warten. Fotos und Backups duerfen laenger dauern. */
+const API_LIMIT_MS = 30000, API_LIMIT_UPLOAD_MS = 180000, API_LIMIT_BACKUP_MS = 1800000;
+let _seiteWirdVerlassen = false;
+window.addEventListener('pagehide', () => { _seiteWirdVerlassen = true; });
+window.addEventListener('pageshow', () => { _seiteWirdVerlassen = false; });
+function apiFehler(msg) { const e = new Error(msg); e.api = true; return e; }
 async function api(method, path, body, isRaw) {
   const opts = { method };
+  const limit = path.startsWith('./api/restore') ? API_LIMIT_BACKUP_MS : (isRaw ? API_LIMIT_UPLOAD_MS : API_LIMIT_MS);
+  const abbruch = new AbortController();
+  const timer = setTimeout(() => abbruch.abort(), limit);
+  opts.signal = abbruch.signal;
   if (body !== undefined) {
     if (isRaw) { opts.body = body; opts.headers = { 'Content-Type': typeof isRaw === 'string' ? isRaw : 'image/jpeg' }; }
     else { opts.body = JSON.stringify(body); opts.headers = { 'Content-Type': 'application/json' }; }
   }
   _beeBusy(true);
-  let res;
-  try { res = await fetch(path, opts); }
-  catch (e) { _beeBusy(false); throw new Error('Server nicht erreichbar – ist das VPN aktiv?'); }
-  _beeBusy(false);
+  try {
+    const res = await fetch(path, opts);
+    return await apiAntwort(res);
+  } catch (e) {
+    if (e.api) throw e;
+    throw apiFehler(abbruch.signal.aborted
+      ? 'Server antwortet nicht – bitte Verbindung prüfen und nochmal versuchen.'
+      : 'Server nicht erreichbar – ist das VPN aktiv?');
+  } finally { clearTimeout(timer); _beeBusy(false); }
+}
+async function apiAntwort(res) {
   /* Nicht (mehr) angemeldet: Cookie abgelaufen oder Passwort geaendert. Statt mit
      der Login-Seite als "Daten" weiterzurechnen, zur Anmeldung wechseln. */
   const zielPfad = res.redirected ? new URL(res.url).pathname : '';
   if (res.status === 401 || zielPfad === '/login' || zielPfad === '/einrichten') {
     location.href = zielPfad === '/einrichten' ? '/einrichten' : '/login';
-    throw new Error('Nicht angemeldet – Weiterleitung zur Anmeldung …');
+    throw apiFehler('Nicht angemeldet – Weiterleitung zur Anmeldung …');
   }
   if (!res.ok) {
     let msg = 'Fehler ' + res.status;
     try { msg = (await res.json()).error || msg; } catch (_) {}
-    throw new Error(msg);
+    throw apiFehler(msg);
   }
   const ct = res.headers.get('Content-Type') || '';
   return ct.includes('application/json') ? res.json() : res;
 }
 const apiGet = (p) => api('GET', p);
+/* Selbst erzeugte ID fuer einen neuen Datensatz. Jedes Formular nimmt fuer alle
+   Speicherversuche dieselbe: Kam nur die Antwort nicht an, aendert der zweite Versuch
+   den schon angelegten Datensatz, statt ihn doppelt anzulegen.
+   (crypto.randomUUID gibt es nur ueber https, im Heimnetz laeuft die App ueber http.) */
+function neueId() {
+  return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+/* Auffangnetz fuer Knoepfe ohne eigene Fehlerbehandlung (Loeschen, Erledigt ...):
+   Frueher passierte bei Verbindungsfehlern sichtbar gar nichts. */
+let _letzteFehlermeldung = { text: '', zeit: 0 };
+window.addEventListener('unhandledrejection', (ev) => {
+  const err = ev.reason;
+  if (!err || !err.api || _seiteWirdVerlassen) return;
+  ev.preventDefault();
+  if (_letzteFehlermeldung.text === err.message && Date.now() - _letzteFehlermeldung.zeit < 3000) return;
+  alert('Fehler: ' + err.message);
+  _letzteFehlermeldung = { text: err.message, zeit: Date.now() };
+});
 /* Volk speichern: nur die gegenüber `orig` geänderten Felder schicken (der Server
    ändert seit v2.9.58 nur mitgeschickte Felder). So überschreibt ein länger offener
    Tab oder ein zweites Gerät keine Felder, die hier gar nicht geändert wurden. */
@@ -277,7 +314,15 @@ const photoURL = (id) => `./api/photos/${id}`;
 /* Zahl parsen, egal ob mit Punkt oder Komma als Dezimaltrennzeichen eingegeben */
 function parseDecimal(str) {
   if(str==null) return NaN;
-  return parseFloat(String(str).trim().replace(',','.'));
+  let s = String(str).replace(/[\s€]/g,'');
+  const punkt = s.lastIndexOf('.'), komma = s.lastIndexOf(',');
+  if(punkt>=0 && komma>=0){
+    /* Beides vorhanden: das hintere trennt die Nachkommastellen, das andere die Tausender (1.250,00) */
+    s = komma>punkt ? s.replace(/\./g,'').replace(',','.') : s.replace(/,/g,'');
+  } else if(/^-?\d{1,3}([.,])\d{3}(\1\d{3})+$/.test(s)){
+    s = s.replace(/[.,]/g,''); // 1.250.000
+  }
+  return parseFloat(s.replace(',','.'));
 }
 /* Automatische Kommasetzung bei Gewichtseingaben: wer am Handy tippt, spart sich das
    Komma - die Trennung sitzt immer nach der zweiten Stelle (1234 -> 12,34, 123 -> 12,3,
@@ -293,6 +338,11 @@ function autoKommaWeight(str) {
 }
 function fmtNum(n) {
   return (Math.round(n*10)/10).toString().replace('.',',');
+}
+/* Geldbetrag fuer ein Eingabefeld - immer mit zwei Nachkommastellen (fmtNum rundet auf
+   eine: aus 12,99 wuerde beim Bearbeiten 13). */
+function fmtGeld(n) {
+  return (Math.round(((parseFloat(n)||0)+Number.EPSILON)*100)/100).toFixed(2).replace('.',',');
 }
 /* kg-Summen aus 250g/500g-Glaesern sind immer ein Vielfaches von 0,25 - eine
    Nachkommastelle rundet z.B. 7,75 auf 7,8 und sieht dann wie ein Rechenfehler
@@ -366,7 +416,10 @@ function startAutoRefresh() {
   _refreshTimer = setInterval(async () => {
     if (nav.view !== 'colony') return;
     try {
-      const entries = await apiGet('./api/entries?colonyId=' + nav.colonyId);
+      const colonyId = nav.colonyId;
+      const entries = await apiGet('./api/entries?colonyId=' + colonyId);
+      /* inzwischen woanders hingewechselt - nicht zurueckspringen */
+      if (nav.view !== 'colony' || nav.colonyId !== colonyId) return;
       const hash = JSON.stringify(entries.map(e => e.id + (e.createdAt||'')));
       if (_lastEntryHash && hash !== _lastEntryHash) {
         _lastEntryHash = hash;
@@ -483,7 +536,7 @@ function oxalBlockReminderPayload(r, lines) {
 }
 async function scheduleOxalBlockReminder(colony, fromDate, stage) {
   try {
-    const reminders = await apiGet('./api/reminders').catch(()=>[]);
+    const reminders = await apiGet('./api/reminders');
     /* Volk aus allen bestehenden Auto-Erinnerungen entfernen (alter Stand) */
     for(const r of reminders){
       const lines = oxalBlockReminderLines(r);
@@ -501,7 +554,7 @@ async function scheduleOxalBlockReminder(colony, fromDate, stage) {
 
     /* Nach dem Aufräumen erneut laden: passende Sammel-Erinnerung (selber Standort,
        selbes Datum) suchen und das Volk dort ergänzen, statt eine neue anzulegen */
-    const fresh = await apiGet('./api/reminders').catch(()=>[]);
+    const fresh = await apiGet('./api/reminders');
     const target = fresh.find((r)=>r.apiaryId===(colony.apiaryId||'') && r.dueDate===dueDate && parseOxalBlockReminderLines(r.text));
     if(target){
       const lines = oxalBlockReminderLines(target);
@@ -520,7 +573,9 @@ async function scheduleOxalBlockReminder(colony, fromDate, stage) {
         createdAt: new Date().toISOString(),
       });
     }
-  } catch(_) {}
+  } catch(err) {
+    showToast('⚠ Erinnerung für die nächste Blockstufe konnte nicht angelegt werden: '+err.message, 0);
+  }
 }
 
 const ENTRY_TYPES = [
@@ -807,13 +862,16 @@ function queenInfoLine(c) {
   return `Königin ${nr}${badge}${gen}${f0}${src}`;
 }
 
-function queenYearField(selectedYear, selectedNr) {
+/* istNeu: nur bei einem neuen Volk das laufende Jahr vorschlagen - bei einem bestehenden
+   ohne Jahresangabe wuerde es sonst beim naechsten Speichern still eingetragen. */
+function queenYearField(selectedYear, selectedNr, istNeu) {
   const cur = new Date().getFullYear();
   const years = [cur, cur-1, cur-2, cur-3];
-  let sel = selectedYear ? String(selectedYear) : String(cur);
-  if (sel !== 'unbekannt' && !years.map(String).includes(sel)) years.unshift(Number(sel));
+  let sel = selectedYear ? String(selectedYear) : (istNeu ? String(cur) : '');
+  if (sel && sel !== 'unbekannt' && !years.map(String).includes(sel)) years.unshift(Number(sel));
   return `<label class="lbl">Königin Jahr</label>
     <select class="inp qyear-select" name="queenYear">
+      ${sel===''?'<option value="" selected>— keine Angabe —</option>':''}
       <option value="unbekannt" ${sel==='unbekannt'?'selected':''}>— Unbekannt —</option>
       ${years.map((y) => {
         const c = queenClass(y);
@@ -902,13 +960,10 @@ function requeueLoadList(settings) {
   catch(_) { return {}; }
 }
 const requeueSaveList = (list) => api('POST','./api/settings',{umweiselListe: JSON.stringify(list)});
-async function requeueLoadActiveColonies() {
-  const apiaries = await apiGet('./api/apiaries');
-  const all = [];
-  await Promise.all(apiaries.map(async(a)=>{
-    const cols = await apiGet('./api/colonies?apiaryId='+a.id);
-    cols.forEach(c=>{ if(!c.archived){ c._apiaryName=a.name; all.push(c); } });
-  }));
+/* Alle aktiven Voelker aller Standorte in EINEM Abruf */
+async function ladeAlleVoelker() {
+  const all = await apiGet('./api/colonies?alle=1');
+  all.forEach(c=>{ c._apiaryName = c.apiaryName || ''; });
   return all;
 }
 /* Sichtbar = manuell hinzugefügt ODER mindestens ein erfülltes Kriterium, das beim
@@ -922,14 +977,16 @@ function requeueItemVisible(item, met) {
    darf nicht die ganze Völkerliste beim Rendern abbrechen lassen. */
 function requeueParseReasons(c) { try { const r = JSON.parse((c && c.requeueReasons) || '[]'); return Array.isArray(r) ? r : []; } catch(_) { return []; } }
 
-/* Gleicht Liste (aktuelles Jahr) und requeueFlag an den Völkern ab. Läuft nach dem
+/* Wichtig: Einstellungen und Eintraege hier NIE mit "bei Fehler leer" laden - sonst wird
+   bei einem Verbindungsaussetzer die ganze Liste durch eine leere ersetzt.
+   Gleicht Liste (aktuelles Jahr) und requeueFlag an den Völkern ab. Läuft nach dem
    Speichern/Löschen von Einträgen und beim Öffnen der Liste - nur wenn der Button aktiv ist. */
 async function syncRequeue(pre) {
   if(window._homeBtnVis && window._homeBtnVis.requeue===false) return null;
   const [settings, entries, colonies] = pre ? [pre.settings, pre.entries, pre.colonies] : await Promise.all([
-    apiGet('./api/settings').catch(()=>({})),
-    apiGet('./api/entries/all').catch(()=>[]),
-    requeueLoadActiveColonies(),
+    apiGet('./api/settings'),
+    apiGet('./api/entries/all'),
+    ladeAlleVoelker(),
   ]);
   const year = String(new Date().getFullYear());
   const auto = requeueComputeAuto(entries, new Set(colonies.map(c=>c.id)));
@@ -978,8 +1035,8 @@ async function syncRequeueSafe(colonyId) {
     if(!colonyId) return void await syncRequeue();
     if(window._homeBtnVis && window._homeBtnVis.requeue===false) return;
     const [settings, entries, colony] = await Promise.all([
-      apiGet('./api/settings').catch(()=>({})),
-      apiGet('./api/entries?colonyId='+colonyId).catch(()=>[]),
+      apiGet('./api/settings'),
+      apiGet('./api/entries?colonyId='+colonyId),
       apiGet('./api/colonies/'+colonyId),
     ]);
     if(colony && !colony.archived) await syncRequeue({settings, entries, colonies:[colony]});
@@ -987,13 +1044,16 @@ async function syncRequeueSafe(colonyId) {
 }
 
 async function renderRequeue() {
+  const veraltet = ansichtBeginnt();
   setHeader('Umweiselung', true);
   const [settings, entries, colonies] = await Promise.all([
-    apiGet('./api/settings').catch(()=>({})),
-    apiGet('./api/entries/all').catch(()=>[]),
-    requeueLoadActiveColonies(),
+    apiGet('./api/settings'),
+    apiGet('./api/entries/all'),
+    ladeAlleVoelker(),
   ]);
+  if(veraltet()) return;
   const synced = await syncRequeue({settings, entries, colonies}).catch(()=>null);
+  if(veraltet()) return;
   const list = synced || requeueLoadList(settings);
   const colById = Object.fromEntries(colonies.map(c=>[c.id,c]));
   const auto = requeueComputeAuto(entries, new Set(colonies.map(c=>c.id)));
@@ -1040,14 +1100,14 @@ async function renderRequeue() {
     ${sections}`;
 
   const mutate = async(y, id, fn) => {
-    const l = requeueLoadList(await apiGet('./api/settings').catch(()=>({})));
+    const l = requeueLoadList(await apiGet('./api/settings'));
     const yl = l[y] ||= {};
     fn(yl, yl[id] ||= {});
     await requeueSaveList(l);
     /* erledigt/entfernt im laufenden Jahr -> Markierung am Volk aufheben */
     if(y===curYear){
       const it = l[y][id];
-      const c = await apiGet('./api/colonies/'+id).catch(()=>null);
+      const c = await apiGet('./api/colonies/'+id);
       const off = it?.done || (!it?.manual && (it?.removedCriteria||[]).length);
       if(c && off && c.requeueFlag) await putColony(c,{...c,requeueFlag:0,requeueReasons:'[]',requeueNote:''});
     }
@@ -1074,7 +1134,7 @@ async function renderRequeue() {
       async(data,close)=>{
         if(!data.colonyId) return alert('Bitte ein Volk auswählen.');
         if(!data.reason.trim()) return alert('Bitte eine Begründung eingeben.');
-        const l = requeueLoadList(await apiGet('./api/settings').catch(()=>({})));
+        const l = requeueLoadList(await apiGet('./api/settings'));
         const yl = l[curYear] ||= {};
         yl[data.colonyId] = {...(yl[data.colonyId]||{}), manual:{reason:data.reason.trim(), addedAt:todayInput()}, done:false, doneAt:''};
         await requeueSaveList(l);
@@ -1118,6 +1178,16 @@ function resizeImage(file, maxSize=1280, quality=0.82) {
     img.src=url;
   });
 }
+/* Laufende Foto-Arbeit (Verkleinern, Hochladen, Milben zaehlen) am Formular vermerken:
+   "Speichern" wartet darauf, sonst fehlt das Foto am Eintrag (siehe openModal).
+   pruefen: danach nicht von selbst speichern, das Ergebnis soll erst angesehen werden. */
+async function fotoArbeit(el, fn, pruefen=false) {
+  const stand = el?.closest('.modal-back')?._fotos;
+  if (!stand) return fn();
+  stand.laufend++;
+  if (pruefen) stand.zaehlt++;
+  try { return await fn(); } finally { stand.laufend--; if (pruefen) stand.zaehlt--; }
+}
 async function uploadPhoto(file, highRes=false) {
   const blob = highRes ? await resizeImage(file, 3000, 0.92) : await resizeImage(file);
   const {id} = await api('POST','./api/photos',blob,true);
@@ -1133,7 +1203,10 @@ async function uploadPhoto(file, highRes=false) {
    "Zaehlung verwerfen" stellt das Zahlfeld wieder her und ruft onDiscard.
    fromSaved: Foto haengt schon am Eintrag (nachtraeglich zaehlen) - dann kein
    Haken "Original speichern". */
-async function varroaAutoCount(file, autoEl, countInp, saveFotos, prev, onDiscard, fromSaved) {
+function varroaAutoCount(file, autoEl, ...rest) {
+  return fotoArbeit(autoEl, () => varroaAutoCountLauf(file, autoEl, ...rest), true);
+}
+async function varroaAutoCountLauf(file, autoEl, countInp, saveFotos, prev, onDiscard, fromSaved) {
   if(prev?.markUrl) URL.revokeObjectURL(prev.markUrl);
   if(countInp && countInp.dataset.vorZaehlung === undefined) countInp.dataset.vorZaehlung = countInp.value;
   autoEl.hidden = false;
@@ -1244,20 +1317,23 @@ function wirePhotos(photos, thumbsId='form-thumbs', allEntries, currentEntryId, 
       const others = (allEntries||[]).filter(e => e.id !== currentEntryId);
       openModal('Foto verschieben',`
         <p class="muted">Zu welchem Eintrag soll das Foto verschoben werden?</p>
-        ${selectField('Eintrag','targetEntryId',others[0]?.id||'',others.map(e=>[e.id,`${fmtDate(e.date)} – ${esc(e.type)}`]))}`,
+        ${selectField('Eintrag','targetEntryId',others[0]?.id||'',others.map(e=>[e.id,`${fmtDate(e.date)} – ${e.type||'Eintrag'}`]))}`,
         async(data,close)=>{
           const target = others.find(e=>e.id===data.targetEntryId);
           if(!target) return;
           const newPhotos = [...(target.photos||[]), photo];
           await api('PUT','./api/entries/'+target.id, {...target, photos: newPhotos});
-          photos.splice(+b.dataset.i, 1);
+          target.photos = newPhotos; // sonst ueberschreibt das naechste Verschieben dieses Foto
+          const i = photos.indexOf(photo);
+          if(i>=0) photos.splice(i, 1);
           draw();
           close();
         },null);
     });
   };
-  document.querySelectorAll('.photo-input').forEach((inp)=>inp.onchange=async(ev)=>{
-    const labels=[...document.querySelectorAll('.btn-photo')];
+  const formular = container.closest('.modal-back') || document;
+  formular.querySelectorAll('.photo-input').forEach((inp)=>inp.onchange=async(ev)=>{
+    const labels=[...formular.querySelectorAll('.btn-photo')];
     labels.forEach((l)=>l.classList.add('busy'));
     const highRes = inp.classList.contains('photo-input-hd');
     if(highRes && onVarroa && ev.target.files[0]){
@@ -1266,12 +1342,14 @@ function wirePhotos(photos, thumbsId='form-thumbs', allEntries, currentEntryId, 
       try{ await onVarroa(f); } finally { labels.forEach((l)=>l.classList.remove('busy')); }
       return;
     }
-    for(const f of [...ev.target.files]){
-      try{const id=await uploadPhoto(f, highRes);photos.push({id,caption:''});}
-      catch(err){alert('Foto-Fehler: '+err.message);}
-    }
+    await fotoArbeit(container, async()=>{
+      for(const f of [...ev.target.files]){
+        try{const id=await uploadPhoto(f, highRes);photos.push({id,caption:''});}
+        catch(err){ if(formular._fotos) formular._fotos.fehler++; alert('Foto-Fehler: '+err.message); }
+      }
+      ev.target.value=''; draw();
+    });
     labels.forEach((l)=>l.classList.remove('busy'));
-    ev.target.value=''; draw();
   });
   draw();
 }
@@ -1397,6 +1475,25 @@ const titleEl = $('#screen-title');
 const backBtn = $('#back-btn');
 let nav = { view:'apiaries', apiaryId:null, colonyId:null };
 
+/* Neue App-Version ist da: neu laden, aber nicht mitten in einer Eingabe - dann erst,
+   wenn das Formular zu ist bzw. bei der Rueckkehr auf die Startseite. */
+let _neuLadenFaellig = false;
+function ladeNeuWennFaellig() {
+  if(!_neuLadenFaellig || document.querySelector('.modal-back')) return;
+  if(nav.view!=='apiaries' && !(nav.view==='colony' || nav.view==='colonies' || nav.view==='all')) return;
+  /* kurz warten: nach dem Schliessen eines Formulars laufen oft noch Folgeschritte */
+  setTimeout(()=>{ if(!document.querySelector('.modal-back') && !_pendingReqs) window.location.reload(); else setTimeout(ladeNeuWennFaellig,1000); }, 300);
+}
+
+/* Schutz gegen Ueberholer: Wer schnell die Seite wechselt, darf nicht von der langsamer
+   ladenden vorherigen Ansicht ueberschrieben werden. Jede Ansicht holt sich beim Start
+   eine Nummer; veraltet() ist wahr, sobald danach eine andere Ansicht begonnen hat. */
+let _ansichtNr = 0, _renderNr = 0;
+function ansichtBeginnt() {
+  const nr = ++_ansichtNr;
+  return () => nr !== _ansichtNr;
+}
+
 function go(view, params={}) {
   if(window._leaveGuard && window._leaveGuard() && !confirm('Ohne zu speichern verlassen?')) return;
   window._leaveGuard = null;
@@ -1412,7 +1509,10 @@ function go(view, params={}) {
   if(!('from' in cleanParams)) cleanParams.from = undefined;
   if(!('fromParams' in cleanParams)) cleanParams.fromParams = undefined;
   nav={...nav,...cleanParams,view};
-  render().then(()=>{
+  if(view==='apiaries') ladeNeuWennFaellig();
+  const fertig=render(), renderNr=_renderNr;
+  fertig.then(()=>{
+    if(renderNr!==_renderNr) return;
     if(typeof restoreScrollY === 'number'){
       /* doppelt verzögert: nach dem Setzen von innerHTML braucht der Browser einen Layout-Tick, bis die neue Höhe wirklich verfügbar ist */
       requestAnimationFrame(()=>requestAnimationFrame(()=>window.scrollTo(0,restoreScrollY)));
@@ -1502,8 +1602,11 @@ function apiaryStatusBarHTML(st) {
 }
 
 async function render() {
+  const renderNr=++_renderNr;
+  const veraltet=ansichtBeginnt();
   try {
     await loadSettings();
+    if(veraltet()) return;
     updateBottomNav();
     if(nav.view==='apiaries') return await renderApiaries();
     if(nav.view==='colonies') return await renderColonies();
@@ -1524,6 +1627,7 @@ async function render() {
     if(nav.view==='verkauf') return await renderVerkauf();
     if(nav.view==='requeue') return await renderRequeue();
   } catch(e) {
+    if(renderNr!==_renderNr) return; // Fehler einer schon verlassenen Ansicht
     app.innerHTML=`<div class="banner-error">${esc(e.message)}
       <button class="btn btn-ghost btn-sm" onclick="location.reload()">Neu laden</button></div>`;
   }
@@ -1596,37 +1700,40 @@ function setHeader(title,showBack){
 }
 
 /* ---------- Betriebsname ---------- */
+/* Liegt seit v2.9.63 in den Server-Einstellungen (gilt fuer alle Geraete). Frueher nur im
+   Browser gespeichert - dieser Wert gilt weiter, bis in den Einstellungen gespeichert wird. */
 function getApiaryName() {
-  try { return localStorage.getItem('beecheck-apiary-name') || 'Imkerei Frerichs'; } catch(_){ return 'Imkerei Frerichs'; }
-}
-function setApiaryName(name) {
-  try { localStorage.setItem('beecheck-apiary-name', name); } catch(_){}
+  if (window._betriebsname != null) return window._betriebsname;
+  try { return localStorage.getItem('beecheck-apiary-name') || ''; } catch(_){ return ''; }
 }
 
 /* ---------- Standorte ---------- */
 async function renderApiaries() {
+  const veraltet = ansichtBeginnt();
   setHeader('BeeTown',false);
-  const apiaries = await apiGet('./api/apiaries');
-  const reminders = await apiGet('./api/reminders');
+  const [apiaries, reminders, alleVoelker, logoDa, pd] = await Promise.all([
+    apiGet('./api/apiaries'),
+    apiGet('./api/reminders'),
+    ladeAlleVoelker(),
+    fetch('./api/logo',{method:'HEAD'}).then(r=>r.ok).catch(()=>false),
+    fetch('./api/platform').then(r=>r.json()).catch(()=>null),
+  ]);
+  if(veraltet()) return;
   const counts={};
   const bkCounts={};
   const statusCounts={};
-  await Promise.all(apiaries.map(async(a)=>{
-    const cols = await apiGet('./api/colonies?apiaryId='+a.id);
+  apiaries.forEach((a)=>{
+    const cols = alleVoelker.filter(c=>c.apiaryId===a.id);
     counts[a.id] = cols.length;
     bkCounts[a.id] = cols.filter(c => isBkName(c.name)).length;
     /* Zustand je Standort fuer den Statusbalken (Tot/Aufgeloest zaehlen nicht mit) */
     const st={ok:0,watch:0,varroa:0,weak:0};
     cols.forEach(c=>{ const s=c.status||'ok'; if(s in st) st[s]++; });
     statusCounts[a.id]=st;
-  }));
+  });
 
   /* Logo-URL mit Cache-Buster */
-  let logoHTML = '';
-  try {
-    const r = await fetch('./api/logo',{method:'HEAD'});
-    if(r.ok) logoHTML = `<img class="brand-logo-custom" src="./api/logo?t=${Date.now()}" alt="Logo">`;
-  } catch(_){}
+  const logoHTML = logoDa ? `<img class="brand-logo-custom" src="./api/logo?t=${Date.now()}" alt="Logo">` : '';
 
   const apiaryName = getApiaryName();
 
@@ -1636,8 +1743,6 @@ async function renderApiaries() {
   let updateNoticeHTML='';
   let hilfeLinkHTML='';
   try{
-    const pr=await fetch('./api/platform');
-    const pd=await pr.json();
     if(pd && pd.setupPortal){
       hilfeLinkHTML=`<button class="btn btn-ghost home-btn ${homeBtnHidden('hilfe')}" id="open-hilfe" title="Hilfe" style="${homeBtnSizeVars('hilfe')}${homeBtnColorStyle('hilfe')}"><span class="home-btn-icon">❓</span>${homeBtnLabelHTML('hilfe','Hilfe')}</button>`;
     }
@@ -1801,39 +1906,42 @@ async function renderApiaries() {
   const searchResultsEl = document.getElementById('search-results');
   const mainContentEl = document.getElementById('apiaries-main-content');
   const searchClearBtn = document.getElementById('global-search-clear');
+  let sucheWiederherstellen = null;
   if(searchInput && searchResultsEl){
     const updateClearBtn = () => { if(searchClearBtn) searchClearBtn.style.display = searchInput.value ? '' : 'none'; };
     let searchGen = 0, searchDebounce;
+    const suche = async (q) => {
+      const myGen = ++searchGen;
+      mainContentEl.style.display='none';
+      searchResultsEl.innerHTML = '<p class="muted" style="padding:.5rem 0">Suche läuft …</p>';
+      let results;
+      try { results = await performSearch(q); }
+      catch(err){
+        if(myGen===searchGen) searchResultsEl.innerHTML = `<p class="banner-error">Suche nicht möglich: ${esc(err.message)}</p>`;
+        return;
+      }
+      if(myGen !== searchGen) return; // veraltete Suche, Ergebnis ignorieren
+      renderSearchResults(searchResultsEl, results, q);
+    };
+    sucheWiederherstellen = suche;
     searchInput.addEventListener('input', () => {
       updateClearBtn();
       clearTimeout(searchDebounce);
+      searchGen++;
       const q = searchInput.value.trim();
       if(!q){ searchResultsEl.innerHTML=''; mainContentEl.style.display=''; return; }
-      searchDebounce = setTimeout(async () => {
-        const myGen = ++searchGen;
-        mainContentEl.style.display='none';
-        searchResultsEl.innerHTML = '<p class="muted" style="padding:.5rem 0">Suche läuft …</p>';
-        const results = await performSearch(q);
-        if(myGen !== searchGen) return; // veraltete Suche, Ergebnis ignorieren
-        renderSearchResults(searchResultsEl, results, q);
-      }, 300);
+      searchDebounce = setTimeout(() => suche(q), 300);
     });
     searchClearBtn?.addEventListener('click', () => {
+      clearTimeout(searchDebounce);
+      searchGen++;
       searchInput.value = '';
       updateClearBtn();
       searchResultsEl.innerHTML = '';
       mainContentEl.style.display = '';
       searchInput.focus();
     });
-    /* Beim Zurückspringen aus einem Suchergebnis: Suche + Position wiederherstellen */
-    if(nav.searchQuery){
-      searchInput.value = nav.searchQuery;
-      updateClearBtn();
-      mainContentEl.style.display='none';
-      searchResultsEl.innerHTML = '<p class="muted" style="padding:.5rem 0">Suche läuft …</p>';
-      const restoredResults = await performSearch(nav.searchQuery);
-      renderSearchResults(searchResultsEl, restoredResults, nav.searchQuery);
-    }
+    if(nav.searchQuery){ searchInput.value = nav.searchQuery; updateClearBtn(); }
   }
 
   $('#open-all').onclick=()=>go('all');
@@ -1872,6 +1980,9 @@ async function renderApiaries() {
     if(r) await markReminderDone(r);
     renderApiaries();
   });
+  /* Beim Zurückspringen aus einem Suchergebnis: Suche + Position wiederherstellen. Bewusst
+     ganz am Ende - die Suche dauert, bis dahin sollen alle Knoepfe schon funktionieren. */
+  if(nav.searchQuery && sucheWiederherstellen) await sucheWiederherstellen(nav.searchQuery);
 }
 
 /* ---------- Globale Suche ---------- */
@@ -1890,20 +2001,15 @@ async function performSearch(query) {
   const results = [];
   const STATUS_TEXT_ALL = { ok:'In Ordnung', watch:'Beobachten', varroa:'Varroa?', weak:'Schwach', dead:'Tot', dissolved:'Aufgelöst' };
 
-  const [apiaries, archivedColonies, allEntries, honeyList, reminders] = await Promise.all([
-    apiGet('./api/apiaries').catch(()=>[]),
-    apiGet('./api/archive').catch(()=>[]),
-    apiGet('./api/entries/all').catch(()=>[]),
-    apiGet('./api/honey_harvests').catch(()=>[]),
-    apiGet('./api/reminders').catch(()=>[]),
+  const [apiaries, activeColonies, archivedColonies, allEntries, honeyList, reminders] = await Promise.all([
+    apiGet('./api/apiaries'),
+    ladeAlleVoelker(),
+    apiGet('./api/archive'),
+    apiGet('./api/entries/all'),
+    apiGet('./api/honey_harvests'),
+    apiGet('./api/reminders'),
   ]);
 
-  let activeColonies = [];
-  await Promise.all(apiaries.map(async(a)=>{
-    const cols = await apiGet('./api/colonies?apiaryId='+a.id).catch(()=>[]);
-    cols.forEach((c)=>{ c.apiaryName=a.name; });
-    activeColonies = activeColonies.concat(cols);
-  }));
   const allColonies = activeColonies.concat(archivedColonies);
 
   const addIfMatch = (blob, entry) => {
@@ -2114,7 +2220,7 @@ function reminderForm(existing, apiaries, after) {
   const repeatMode = existing?.repeatMode || 'none';
   const repeatWeekdays = new Set((existing?.repeatWeekdays||[]).map(Number));
   openModal(existing?'Erinnerung bearbeiten':'Erinnerung',`
-    ${selectField('Standort','apiaryId',existing?.apiaryId||'',
+    ${selectField('Standort','apiaryId',apiaries.some(a=>a.id===existing?.apiaryId)?existing.apiaryId:'',
       [['','— kein Standort —'], ...apiaries.map(a=>[a.id, a.name])])}
     ${textareaField('Text','text',existing?.text||'')}
     ${field('Datum','dueDate',existing?.dueDate||'','','date')}
@@ -2131,7 +2237,7 @@ function reminderForm(existing, apiaries, after) {
     </div>
     <input class="inp" name="repeatIntervalWeeks" id="reminder-repeat-interval" type="number" min="1" placeholder="Alle wie viele Wochen?" value="${existing?.repeatIntervalWeeks||''}" style="margin-top:.4rem${repeatMode==='interval'?'':';display:none'}">
     <input class="inp" name="repeatMonthDay" id="reminder-repeat-monthday" type="number" min="1" max="31" placeholder="Tag im Monat (1-31)" value="${existing?.repeatMonthDay||''}" style="margin-top:.4rem${repeatMode==='monthday'?'':';display:none'}">`,
-    async(data,close)=>{
+    async(data,close,neu)=>{
       if(!data.text.trim()) return alert('Bitte einen Text eingeben.');
       const apiary = apiaries.find(a=>a.id===data.apiaryId);
       const chosenWeekdays = [...document.querySelectorAll('.reminder-weekday-chk:checked')].map(el=>parseInt(el.value));
@@ -2155,7 +2261,7 @@ function reminderForm(existing, apiaries, after) {
         repeatMonthDay,
       };
       if(existing) await api('PUT','./api/reminders/'+existing.id, payload);
-      else await api('POST','./api/reminders',{...payload, createdAt:new Date().toISOString()});
+      else await api('POST','./api/reminders',{...payload, neueId:neu, createdAt:new Date().toISOString()});
       close(); done();
     },
     existing ? async(close)=>{
@@ -2248,10 +2354,10 @@ function apiaryForm(existing,after) {
     ${field('Name','name',existing?.name,true)}
     ${field('Lage / Ort','location',existing?.location)}
     ${textareaField('Notizen','notes',existing?.notes)}`,
-    async(data,close)=>{
+    async(data,close,neu)=>{
       if(!data.name.trim()) return alert('Bitte einen Namen eingeben.');
       if(existing) await api('PUT','./api/apiaries/'+existing.id,data);
-      else await api('POST','./api/apiaries',{...data,createdAt:new Date().toISOString()});
+      else await api('POST','./api/apiaries',{...data,neueId:neu,createdAt:new Date().toISOString()});
       close(); done();
     },
     existing?async(close)=>{
@@ -2263,21 +2369,22 @@ function apiaryForm(existing,after) {
 
 /* ---------- Völker ---------- */
 async function renderColonies() {
-  const apiary=(await apiGet('./api/apiaries')).find((a)=>a.id===nav.apiaryId);
+  const veraltet = ansichtBeginnt();
+  const [apiaries,colonies,uebersicht]=await Promise.all([
+    apiGet('./api/apiaries'),
+    apiGet('./api/colonies?apiaryId='+nav.apiaryId),
+    apiGet('./api/entries/uebersicht'), // je Volk: Anzahl + neuester Eintrag
+  ]);
+  if(veraltet()) return;
+  const apiary=apiaries.find((a)=>a.id===nav.apiaryId);
   if(!apiary) return go('apiaries');
   setHeader(apiary.name,true);
-  const colonies=await apiGet('./api/colonies?apiaryId='+apiary.id);
   const entryCounts={}; const swarmFlags={};
-  await Promise.all(colonies.map(async c=>{
-    try{
-      const e=await apiGet('./api/entries?colonyId='+c.id);
-      entryCounts[c.id]=e.length;
-      if(e.length){
-        const obs=e[0].obs||[];
-        swarmFlags[c.id]=obs.includes('swarm_open')||obs.includes('swarm_capped');
-      }
-    } catch(_){ entryCounts[c.id]=0; }
-  }));
+  colonies.forEach(c=>{
+    const u=uebersicht[c.id];
+    entryCounts[c.id]=u?.anzahl||0;
+    swarmFlags[c.id]=!!u && (u.obs||[]).some(o=>o==='swarm_open'||o==='swarm_capped');
+  });
   app.innerHTML=`
     <div class="toolbar">
       <button class="btn btn-primary" id="add-colony">+ Volk</button>
@@ -2321,6 +2428,12 @@ ${c.requeueFlag?(()=>{const _r=requeueParseReasons(c);const _cls=_r.includes('Sa
   app.querySelectorAll('[data-open]').forEach((el)=>el.onclick=()=>go('colony',{colonyId:el.dataset.open,from:null,fromParams:null,backScrollY:window.scrollY}));
 }
 
+/* Nach dem Speichern am Volk zurueck zur Voelkerliste. Aus der Volk-Ansicht heraus ueber
+   go(), damit Zurueck-Pfeil und Auto-Aktualisierung zur angezeigten Seite passen. */
+function zurVoelkerliste() {
+  if(nav.view==='colony') go('colonies',{apiaryId:nav.apiaryId,restoreScrollY:nav.backScrollY});
+  else renderColonies();
+}
 function enableSortMode() {
   const list=document.getElementById('colony-list');
   if(!list) return;
@@ -2439,17 +2552,18 @@ async function bulkColonyForm(colonies) {
 async function colonyForm(apiaryId, existing) {
   const scales = await apiGet('./api/scales');
   const scaleOpts = [['','— keine —'], ...scales.map((s)=>[s.id, s.name])];
+  const scaleVal = scales.some((s)=>s.id===existing?.scaleId) ? existing.scaleId : ''; // Waage geloescht -> keine
   let defaultZiel = existing?.zielGewicht || '';
   if(!existing){
     try{ const s = await apiGet('./api/settings'); defaultZiel = s.zielGewicht || '40'; }catch(_){}
   }
   openModal(existing?'Volk bearbeiten':'Neues Volk',`
     ${field('Name / Nummer','name',existing?.name,true)}
-    ${queenYearField(existing?.queenYear, existing?.queenNr)}
+    ${queenYearField(existing?.queenYear, existing?.queenNr, !existing)}
     ${selectField('Königin Generation','queenGen',existing?.queenGen||'',[['','— unbekannt —'],['F0','F0'],['F1','F1'],['F2','F2'],['Fx','Fx']])}
     ${selectField('Zustand','status',existing?.status||'ok',[['ok','In Ordnung'],['watch','Beobachten'],['varroa','Varroa?'],['weak','Schwach'],['dead','Tot'],['dissolved','Aufgelöst']])}
     ${field('Herkunft','source',existing?.source)}
-    ${selectField('Waage','scaleId',existing?.scaleId||'',scaleOpts)}
+    ${selectField('Waage','scaleId',scaleVal,scaleOpts)}
     ${textareaField('Notizen','notes',existing?.notes)}
     <hr class="form-divider">
     <label class="lbl form-section-label">Gewicht</label>
@@ -2483,7 +2597,7 @@ async function colonyForm(apiaryId, existing) {
     <button type="button" class="btn btn-ghost block" id="m-requeue">⚠ Umweiselung markieren</button>
     <button type="button" class="btn btn-ghost block ${existing.breedFlag?'btn-active':''}" id="m-breed">${existing.breedFlag?'⭐ Nachzucht aufheben':'⭐ Als Nachzucht markieren'}</button>
     <button type="button" class="btn btn-ghost block" id="m-archive">📦 Ins Archiv verschieben</button>`:''}`,
-    async(data,close)=>{
+    async(data,close,neu)=>{
       if(!data.name.trim()) return alert('Bitte einen Namen eingeben.');
       // honigRaeume aus hidden input holen (liegt außerhalb der form)
       const hrInp = document.getElementById('hr-data-input');
@@ -2491,11 +2605,15 @@ async function colonyForm(apiaryId, existing) {
       if(existing){
         // existing als Basis – verhindert dass Felder wie requeueFlag etc. verloren gehen
         const payload = {...existing, ...data};
+        /* Gewicht von Hand geaendert -> das "Stand"-Datum gehoert dazu */
+        if(String(data.currentWeight||'')!==String(existing.currentWeight||''))
+          payload.currentWeightDate = data.currentWeight ? todayInput() : '';
         await putColony(existing, payload);
       } else {
-        await api('POST','./api/colonies',{...data,apiaryId,createdAt:new Date().toISOString()});
+        await api('POST','./api/colonies',{...data,neueId:neu,apiaryId,
+          currentWeightDate:data.currentWeight?todayInput():'',createdAt:new Date().toISOString()});
       }
-      close(); renderColonies();
+      close(); zurVoelkerliste();
     },
     existing?async(close)=>{
       if(!confirm('Volk inkl. aller Einträge endgültig löschen?')) return;
@@ -2519,7 +2637,7 @@ async function colonyForm(apiaryId, existing) {
     const br=document.getElementById('m-breed');
     if(br) br.onclick=async()=>{
       await putColony(existing,{...existing,breedFlag:existing.breedFlag?0:1});
-      document.querySelector('.modal-back')?.remove(); renderColonies();
+      document.querySelector('.modal-back')?.remove(); zurVoelkerliste();
     };
   }
 }
@@ -2540,32 +2658,33 @@ function requeueForm(colony, apiaryId) {
       const reasons=[...document.querySelectorAll('.rq-check:checked')].map((x)=>x.value);
       await putColony(colony,{...colony,requeueFlag:clear?0:1,requeueReasons:clear?'[]':JSON.stringify(reasons),requeueNote:clear?'':data.requeueNote});
       /* Umweiselungsliste (laufendes Jahr) mitziehen: aufheben = entfernen, markieren = manueller Eintrag */
-      try {
-        const year = String(new Date().getFullYear());
-        const l = requeueLoadList(await apiGet('./api/settings').catch(()=>({})));
-        const yl = l[year] ||= {};
-        if(clear){
-          const ents = await apiGet('./api/entries?colonyId='+colony.id).catch(()=>[]);
-          const met = Object.keys(requeueComputeAuto(ents, new Set([colony.id]))[year]?.[colony.id] || {});
-          yl[colony.id] = {...(yl[colony.id]||{}), removedCriteria:met, manual:null, done:false, doneAt:''};
-        } else {
-          const reason = [reasons.join(', '), (data.requeueNote||'').trim()].filter(Boolean).join(' – ') || 'Am Volk markiert';
-          yl[colony.id] = {...(yl[colony.id]||{}), manual:{reason, addedAt:todayInput()}, done:false, doneAt:''};
-        }
-        await requeueSaveList(l);
-      } catch(_) {}
-      close(); renderColonies();
+      const year = String(new Date().getFullYear());
+      const l = requeueLoadList(await apiGet('./api/settings'));
+      const yl = l[year] ||= {};
+      if(clear){
+        const ents = await apiGet('./api/entries?colonyId='+colony.id);
+        const met = Object.keys(requeueComputeAuto(ents, new Set([colony.id]))[year]?.[colony.id] || {});
+        yl[colony.id] = {...(yl[colony.id]||{}), removedCriteria:met, manual:null, done:false, doneAt:''};
+      } else {
+        const reason = [reasons.join(', '), (data.requeueNote||'').trim()].filter(Boolean).join(' – ') || 'Am Volk markiert';
+        yl[colony.id] = {...(yl[colony.id]||{}), manual:{reason, addedAt:todayInput()}, done:false, doneAt:''};
+      }
+      await requeueSaveList(l);
+      close(); zurVoelkerliste();
     },null);
 }
 
 /* ---------- Stockkarte ---------- */
 async function renderColony() {
+  const veraltet = ansichtBeginnt();
   const colony=await apiGet('./api/colonies/'+nav.colonyId);
+  if(veraltet()) return;
   if(!colony) return go('colonies',{apiaryId:nav.apiaryId});
   const isArchived=!!colony.archived;
   nav.apiaryId=colony.apiaryId;
   setHeader(colony.name,true);
   const entries=await apiGet('./api/entries?colonyId='+colony.id);
+  if(veraltet()) return;
   _lastEntryHash = JSON.stringify(entries.map(e=>e.id+(e.createdAt||'')));
   startAutoRefresh();
 
@@ -2574,6 +2693,7 @@ async function renderColony() {
     const scales=await apiGet('./api/scales');
     const scale=scales.find((s)=>s.id===colony.scaleId);
     if(scale&&safeHttpUrl(scale.url)) scaleLink=`<a class="btn btn-ghost btn-sm scale-link" href="${esc(safeHttpUrl(scale.url))}" target="_blank" rel="noopener">⚖️ ${esc(scale.name)}</a>`;
+    if(veraltet()) return;
   }
 
   app.innerHTML=`
@@ -2722,12 +2842,16 @@ function entryForm(colonyId, existing, colony, allEntries) {
     </div>
     ${field('Gewicht (kg)','gewicht',existingExtra.gewicht||'','','number')}
     ${textareaField('Notizen','notes',existing?.notes)}`,
-    async(data,close)=>{
-      const obs_extra={...swarmCounts, ...selectValues,
+    async(data,close,neu)=>{
+      /* existingExtra zuerst: Felder, die dieses Formular nicht kennt (z. B. die Teilgewichte
+         aus der Gewichtserfassung), bleiben beim Bearbeiten erhalten. */
+      const obs_extra={...existingExtra, ...swarmCounts, ...selectValues,
         gewicht: data.gewicht||'',
         fuetterType: document.getElementById('btn-fuettern')?.classList.contains('on') ? (data.fuetterType||'') : '',
         fuetterMenge: document.getElementById('btn-fuettern')?.classList.contains('on') ? (data.fuetterMenge||'') : '',
         wabenPositions: entryWabenPositions};
+      delete obs_extra.wildbau_stufe; // Altfeld, steckt jetzt in wildbauLevel
+      if(String(existingExtra.gewicht||'')!==String(data.gewicht||'')){ delete obs_extra.teilgewicht1; delete obs_extra.teilgewicht2; }
       const oxalBtn=document.getElementById('btn-oxal');
       if(oxalBtn?.classList.contains('on')) obs.add('oxal');
       else obs.delete('oxal');
@@ -2750,10 +2874,11 @@ function entryForm(colonyId, existing, colony, allEntries) {
       }
       /* varroaCount kommt aus dem Formularfeld; varroaAnts mitschicken, sonst
          setzt der Server beides beim Bearbeiten einer Zaehlung auf leer. */
-      const payload={...data,photos,obs:[...obs],obs_extra,demareeAction:demareeActionVal,entryHrNr,oxalBlockAction:oxalBlockActionVal,
+      const entryDate = data.date || todayInput();
+      const payload={...data,date:entryDate,photos,obs:[...obs],obs_extra,demareeAction:demareeActionVal,entryHrNr,oxalBlockAction:oxalBlockActionVal,
         varroaAnts:existing?.varroaAnts||0};
       if(existing) await api('PUT','./api/entries/'+existing.id,payload);
-      else await api('POST','./api/entries',{...payload,colonyId,createdAt:new Date().toISOString()});
+      else await api('POST','./api/entries',{...payload,neueId:neu,colonyId,createdAt:new Date().toISOString()});
       if(varroaAuto?.markUrl) URL.revokeObjectURL(varroaAuto.markUrl);
       /* Alle colony-Updates in einem einzigen PUT zusammenfassen */
       if(colony){
@@ -2762,7 +2887,6 @@ function entryForm(colonyId, existing, colony, allEntries) {
         /* Beim Bearbeiten eines alten Eintrags nur das ans Volk weitergeben, was sich an
            diesem Eintrag tatsaechlich geaendert hat – sonst wuerde z. B. eine Notiz-Korrektur
            die Demaree-Stufe erneut erhoehen oder ein altes Gewicht zurueckschreiben. */
-        const entryDate = data.date || todayInput();
         const dateChanged = !!existing && (existing.date||'') !== entryDate;
         if(demareeActionVal && !existing?.demareeAction){
           colonyUpdate.demareeStage = String(nextStage);
@@ -2814,6 +2938,24 @@ function entryForm(colonyId, existing, colony, allEntries) {
     existing?async(close)=>{
       if(!confirm('Diesen Eintrag löschen?')) return;
       await api('DELETE','./api/entries/'+existing.id);
+      /* Am Volk stehende Angaben, die von DIESEM Eintrag stammen, auf den naechstaelteren
+         Eintrag zuruecksetzen (oder leeren) - sonst zeigt das Volk z. B. eine geloeschte Kaefigung. */
+      if(colony){
+        const upd={...colony};
+        const neuesterMit=(pruef)=>(allEntries||[]).filter(e=>e.id!==existing.id && e.date && pruef(e))
+          .sort((a,b)=>b.date.localeCompare(a.date))[0];
+        [['weiselprobe','weiselprobeDate'],['kaefigung','kaefigungDate'],['koeniginFrei','koeniginFreiDate']].forEach(([key,feld])=>{
+          if(!(existing.obs||[]).includes(key) || !colony[feld] || colony[feld]!==existing.date) return;
+          upd[feld]=neuesterMit(e=>(e.obs||[]).includes(key))?.date||'';
+        });
+        if(existingExtra.gewicht && colony.currentWeightDate===existing.date
+           && parseFloat(colony.currentWeight)===parseFloat(existingExtra.gewicht)){
+          const vorher=neuesterMit(e=>requeueEntryExtra(e).gewicht);
+          upd.currentWeight=vorher?String(requeueEntryExtra(vorher).gewicht):'';
+          upd.currentWeightDate=vorher?vorher.date:'';
+        }
+        await putColony(colony, upd);
+      }
       await syncRequeueSafe(colonyId);
       close(); renderColony();
     }:null);
@@ -2944,6 +3086,9 @@ function massEntryForm(apiaryId, colonies) {
   const obs=new Set(),swarmCounts={swarm_open_count:0,swarm_capped_count:0},massPhotos=[];
   let massWeiselprobe=false, massKaefigung=false, massKoeniginFrei=false;
   let massWabenPositions=[];
+  /* Je Volk feste Eintrags-ID und schon hochgeladene Fotos: Bricht das Speichern mittendrin
+     ab, macht der naechste Versuch dort weiter, statt alles doppelt anzulegen. */
+  const massStand=new Map();
   const selectValues={swarmMood:'', wildbauLevel:'', wabenAnzahl:''};
   const FUETTER_TYPES=['Zuckerwasser (1 : 1,2)','Zuckerwasser (1 : 1)','Zuckerwasser (3 : 2)','Sirup'];
   openModal('Sammeleintrag',`
@@ -2979,29 +3124,38 @@ function massEntryForm(apiaryId, colonies) {
       const ids=[...document.querySelectorAll('.col-check:checked')].map((x)=>x.value);
       if(ids.length===0) return alert('Bitte mindestens ein Volk auswählen.');
       const oxalMassBtn=document.getElementById('mass-btn-oxal');
-      if(oxalMassBtn?.classList.contains('on')) obs.add('oxal');
+      if(oxalMassBtn?.classList.contains('on')) obs.add('oxal'); else obs.delete('oxal');
       const futterkranzprobeMassBtn=document.getElementById('mass-btn-futterkranzprobe');
-      if(futterkranzprobeMassBtn?.classList.contains('on')) obs.add('futterkranzprobe');
+      if(futterkranzprobeMassBtn?.classList.contains('on')) obs.add('futterkranzprobe'); else obs.delete('futterkranzprobe');
       const koeniginAbgedruecktMassBtn=document.getElementById('mass-btn-koenigin-abgedrueckt');
-      if(koeniginAbgedruecktMassBtn?.classList.contains('on')) obs.add('koeniginabgedrueckt');
+      if(koeniginAbgedruecktMassBtn?.classList.contains('on')) obs.add('koeniginabgedrueckt'); else obs.delete('koeniginabgedrueckt');
       const obs_extra={...swarmCounts, ...selectValues,
         fuetterType: document.getElementById('mass-btn-fuettern')?.classList.contains('on') ? (data.fuetterType||'') : '',
         fuetterMenge: document.getElementById('mass-btn-fuettern')?.classList.contains('on') ? (data.fuetterMenge||'') : '',
         wabenPositions: massWabenPositions};
-      for(const cid of ids){
-        const photos=[];
-        for(const mp of massPhotos){ try{const r=await api('POST','./api/photos',mp.blob,true);photos.push({id:r.id,caption:mp.caption||''});}catch(_){} }
-        await api('POST','./api/entries',{colonyId:cid,type:data.type,date:data.date,notes:data.notes,food:data.food,photos,obs:[...obs],obs_extra,createdAt:new Date().toISOString()});
-        if(massWeiselprobe||massKaefigung||massKoeniginFrei){
+      const datum=data.date||todayInput();
+      let fertig=0;
+      try{
+        for(const cid of ids){
+          if(!massStand.has(cid)) massStand.set(cid,{id:neueId(),fotos:new Map()});
+          const stand=massStand.get(cid);
+          for(const mp of massPhotos){
+            if(!stand.fotos.has(mp)) stand.fotos.set(mp,(await api('POST','./api/photos',mp.blob,true)).id);
+          }
+          const photos=massPhotos.map(mp=>({id:stand.fotos.get(mp),caption:mp.caption||''}));
+          await api('POST','./api/entries',{neueId:stand.id,colonyId:cid,type:data.type,date:datum,notes:data.notes,food:data.food,photos,obs:[...obs],obs_extra,createdAt:new Date().toISOString()});
           const col=colonies.find(c=>c.id===cid);
-          if(col){
+          if(col && (massWeiselprobe||massKaefigung||massKoeniginFrei)){
             const upd={...col};
-            if(massWeiselprobe)   upd.weiselprobeDate  =data.date||todayInput();
-            if(massKaefigung)     upd.kaefigungDate     =data.date||todayInput();
-            if(massKoeniginFrei)  upd.koeniginFreiDate  =data.date||todayInput();
+            if(massWeiselprobe)   upd.weiselprobeDate  =datum;
+            if(massKaefigung)     upd.kaefigungDate    =datum;
+            if(massKoeniginFrei)  upd.koeniginFreiDate =datum;
             await putColony(col, upd);
           }
+          fertig++;
         }
+      }catch(err){
+        throw new Error(`${err.message}\n\n${fertig} von ${ids.length} Völkern sind gespeichert. „Speichern“ nochmal antippen, um den Rest nachzuholen (nichts wird doppelt angelegt).`);
       }
       await syncRequeueSafe();
       close(); alert(ids.length+' Einträge erstellt.'); renderColonies();
@@ -3074,27 +3228,29 @@ function massEntryForm(apiaryId, colonies) {
     thumbs.querySelectorAll('.thumb-del').forEach((b)=>b.onclick=()=>{massPhotos.splice(+b.dataset.i,1);drawMass();});
     thumbs.querySelectorAll('.cap-inp').forEach((inp)=>inp.oninput=()=>{massPhotos[+inp.dataset.i].caption=inp.value;});
   };
+  const massFormular=thumbs.closest('.modal-back');
   document.querySelectorAll('.mass-photo').forEach((inp)=>inp.onchange=async(ev)=>{
     const labels=[...document.querySelectorAll('.btn-photo')];labels.forEach((l)=>l.classList.add('busy'));
-    for(const f of [...ev.target.files]){try{const blob=await resizeImage(f);massPhotos.push({blob,url:URL.createObjectURL(blob),caption:''});}catch(err){alert('Foto-Fehler: '+err.message);}}
-    labels.forEach((l)=>l.classList.remove('busy'));ev.target.value='';drawMass();
+    await fotoArbeit(thumbs, async()=>{
+      for(const f of [...ev.target.files]){
+        try{const blob=await resizeImage(f);massPhotos.push({blob,url:URL.createObjectURL(blob),caption:''});}
+        catch(err){ massFormular._fotos.fehler++; alert('Foto-Fehler: '+err.message); }
+      }
+      ev.target.value='';drawMass();
+    });
+    labels.forEach((l)=>l.classList.remove('busy'));
   });
   drawMass();
 }
 
 /* ---------- Alle Völker ---------- */
 async function renderAll() {
+  const veraltet = ansichtBeginnt();
   setHeader('Alle Völker', true);
-  const apiaries = await apiGet('./api/apiaries');
-  const settings = await apiGet('./api/settings').catch(()=>({}));
-
-  // Alle Völker aller Standorte laden
-  let all = [];
-  await Promise.all(apiaries.map(async(a) => {
-    const colsData = await apiGet('./api/colonies?apiaryId=' + a.id);
-    colsData.forEach(c => { c._apiaryName = a.name; });
-    all = all.concat(colsData);
-  }));
+  const [settings, all] = await Promise.all([apiGet('./api/settings'), ladeAlleVoelker()]);
+  const cols = getAllCols(settings);
+  const uebersicht = cols.showLastEntry ? await apiGet('./api/entries/uebersicht') : {};
+  if(veraltet()) return;
 
   // Alphabetisch, BK* ans Ende
   all.sort((a,b) => {
@@ -3110,16 +3266,8 @@ async function renderAll() {
     return;
   }
 
-  const cols = getAllCols(settings);
-  let lastEntryMap = {};
-  if(cols.showLastEntry){
-    await Promise.all(all.map(async c=>{
-      try{
-        const ents=await apiGet('./api/entries?colonyId='+c.id);
-        lastEntryMap[c.id]=ents.length?fmtDate(ents[0].date):'';
-      }catch(_){}
-    }));
-  }
+  const lastEntryMap = {};
+  all.forEach(c=>{ lastEntryMap[c.id] = uebersicht[c.id] ? fmtDate(uebersicht[c.id].datum) : ''; });
   const STATUS_ICON = { ok:'🟢', watch:'🟡', varroa:'<img class="status-varroa-icon-sm" src="./icons/varroa.png" alt="Varroa?">', weak:'🟠', dead:'💀', dissolved:'✕' };
   const schlupfDays = parseInt(settings.schlupfDays || '11');
   const eilageDays  = parseInt(settings.eilageDays  || '28');
@@ -3294,12 +3442,14 @@ function printAllList(all, settings) {
 
 /* ---------- Honig-Ernte ---------- */
 async function renderHoney() {
+  const veraltet = ansichtBeginnt();
   setHeader('Honig-Ernte', true);
   const [list, apiaries, trachtenList] = await Promise.all([
     apiGet('./api/honey_harvests'),
     apiGet('./api/apiaries'),
     apiGet('./api/trachten')
   ]);
+  if(veraltet()) return;
 
   const gesamt = list.reduce((s, h) => s + (h.menge || 0), 0);
   const byYear = {};
@@ -3394,6 +3544,13 @@ async function renderHoney() {
   function harvestModal(title, existing) {
     const curYear = new Date().getFullYear();
     const h = existing || {};
+    /* Tracht der Ernte auch dann anbieten, wenn sie in den Einstellungen umbenannt/geloescht wurde */
+    const trachtOptionen = (gewaehlt) => {
+      const namen = trachtenList.map(t => t.name);
+      if (h.tracht && !namen.includes(h.tracht)) namen.push(h.tracht);
+      const leer = existing && !h.tracht ? `<option value="" ${gewaehlt?'':'selected'}>– keine Angabe –</option>` : '';
+      return leer + namen.map(n => `<option value="${esc(n)}" ${n===gewaehlt?'selected':''}>${esc(n)}</option>`).join('');
+    };
     openModal(title, `
       <label class="lbl">Standort</label>
       <select class="inp" name="apiaryId">
@@ -3404,8 +3561,7 @@ async function renderHoney() {
       <input class="inp" name="year" type="number" value="${h.year || curYear}" min="2000" max="2099" required>
       <label class="lbl">Tracht</label>
       <select class="inp" name="tracht" id="harvest-tracht-select">
-        ${trachtenList.map(t =>
-          `<option value="${esc(t.name)}" ${(h.tracht||trachtenList[0]?.name)===t.name?'selected':''}>${esc(t.name)}</option>`).join('')}
+        ${trachtOptionen(existing ? h.tracht : trachtenList[0]?.name)}
       </select>
       <button type="button" class="btn btn-ghost btn-sm" id="harvest-add-tracht" style="margin-top:.4rem">+ Neue Tracht</button>
       <label class="lbl">Menge (kg)</label>
@@ -3415,8 +3571,8 @@ async function renderHoney() {
       <label class="lbl">Notizen (optional)</label>
       <input class="inp" name="notizen" type="text" value="${esc(h.notizen||'')}" placeholder="Anmerkungen">
     `,
-    async (data, close) => {
-      if (!data.year || !data.menge) return;
+    async (data, close, neu) => {
+      if (!data.year || !data.menge) return alert('Bitte Jahr und Menge eingeben.');
       const apiaryName = data.apiaryId
         ? (apiaries.find(a => a.id === data.apiaryId) || {}).name || ''
         : '';
@@ -3432,7 +3588,7 @@ async function renderHoney() {
       if (existing) {
         await api('PUT', './api/honey_harvests/' + existing.id, payload);
       } else {
-        await api('POST', './api/honey_harvests', payload);
+        await api('POST', './api/honey_harvests', {...payload, neueId:neu});
       }
       close();
       renderHoney();
@@ -3448,10 +3604,7 @@ async function renderHoney() {
       trachtForm(null, (id, name) => {
         trachtenList.push({ id, name });
         const sel = document.getElementById('harvest-tracht-select');
-        if (sel) {
-          sel.innerHTML = trachtenList.map(t =>
-            `<option value="${esc(t.name)}" ${t.name===name?'selected':''}>${esc(t.name)}</option>`).join('');
-        }
+        if (sel) sel.innerHTML = trachtOptionen(name);
       });
     };
   }
@@ -3493,12 +3646,12 @@ function honeyStirBatchModal(existing, onSaved) {
     <label class="check-item" style="margin-top:.8rem"><input type="checkbox" id="stirbatch-done" ${existing.status==='done'?'checked':''}><span>Abgeschlossen</span></label>
     <label class="lbl" style="margin-top:.6rem">Schlussfazit</label>
     <textarea class="inp" name="conclusion" rows="4">${esc(existing.conclusion||'')}</textarea>`:''}`,
-    async (data, close) => {
+    async (data, close, neu) => {
       if (existing) {
         const status = document.getElementById('stirbatch-done').checked ? 'done' : 'active';
         await api('PUT', './api/honey_stir_batches/'+existing.id, {...existing, ...data, status});
       } else {
-        await api('POST', './api/honey_stir_batches', data);
+        await api('POST', './api/honey_stir_batches', {...data, neueId:neu});
       }
       close();
       onSaved();
@@ -3506,8 +3659,10 @@ function honeyStirBatchModal(existing, onSaved) {
 }
 
 async function renderHoneyStir() {
+  const veraltet = ansichtBeginnt();
   setHeader('Rühren', true);
   const batches = await apiGet('./api/honey_stir_batches');
+  if(veraltet()) return;
 
   app.innerHTML = `
     <p class="muted" style="font-size:.8rem; margin:0 0 .8rem">Hier den Rührvorgang beim cremig Rühren von Honig
@@ -3542,8 +3697,10 @@ async function renderHoneyStir() {
 }
 
 async function renderHoneyStirBatch() {
+  const veraltet = ansichtBeginnt();
   const batchId = nav.batchId;
   const batches = await apiGet('./api/honey_stir_batches');
+  if(veraltet()) return;
   const batch = batches.find(b => b.id === batchId);
   setHeader(batch ? (batch.honeyType || 'Rühren') : 'Rühren', true);
   if (!batch) {
@@ -3551,6 +3708,7 @@ async function renderHoneyStirBatch() {
     return;
   }
   const entries = await apiGet('./api/honey_stir_entries?batchId=' + batchId);
+  if(veraltet()) return;
 
   const entryModal = (existing) => {
     const photos = existing ? [...(existing.photos||[])] : [];
@@ -3559,13 +3717,13 @@ async function renderHoneyStirBatch() {
       <input class="inp" name="date" type="datetime-local" value="${existing ? existing.date : nowDateTimeInput()}">
       <label class="lbl">Temperatur (°C)</label>
       <input class="inp" name="temp" type="text" inputmode="decimal" value="${existing?esc(existing.temp):''}" placeholder="z. B. 22">
-      ${selectField('Aussehen','appearance', existing?existing.appearance:STIR_APPEARANCE_OPTIONS[0], STIR_APPEARANCE_OPTIONS.map(o=>[o,o]))}
+      ${selectField('Aussehen','appearance', existing?existing.appearance:STIR_APPEARANCE_OPTIONS[0], [...(existing&&!existing.appearance?[['','–']]:[]), ...STIR_APPEARANCE_OPTIONS.map(o=>[o,o])])}
       ${textareaField('Info','notes',existing?.notes)}
       ${photoButtonsHTML('stir-thumbs')}`,
-      async (data, close) => {
+      async (data, close, neu) => {
         data.photos = photos;
         if (existing) await api('PUT', './api/honey_stir_entries/'+existing.id, data);
-        else await api('POST', './api/honey_stir_entries', {...data, batchId});
+        else await api('POST', './api/honey_stir_entries', {...data, neueId:neu, batchId});
         close();
         renderHoneyStirBatch();
       },
@@ -3651,34 +3809,33 @@ const SUGAR_PER_LITER = {
 };
 
 async function renderFuetterung() {
+  const veraltet = ansichtBeginnt();
   setHeader('Fütterung', true);
   const curYear = new Date().getFullYear();
-  const apiaries = await apiGet('./api/apiaries');
   const fmtKgZ = (n) => n.toFixed(2).replace('.',',');
   const fmtL = (n) => n.toFixed(1).replace('.',',');
 
   // Struktur: byColony[colonyId] = { name, apiaryName, byType: { typ: {liter, zuckerKg} } }
   // (nach ID, nicht Name: gleichnamige Voelker an verschiedenen Standorten getrennt)
   const byColony = {};
-  await Promise.all(apiaries.map(async a => {
-    const colonies = await apiGet('./api/colonies?apiaryId=' + a.id);
-    await Promise.all(colonies.map(async c => {
-      const entries = await apiGet('./api/entries?colonyId=' + c.id);
-      entries.forEach(e => {
-        const extra = e.obs_extra ? (typeof e.obs_extra === 'string' ? JSON.parse(e.obs_extra) : e.obs_extra) : {};
-        if(!extra.fuetterType) return;
-        const year = e.date ? parseInt(e.date.slice(0,4)) : 0;
-        if(year !== curYear) return;
-        if(!byColony[c.id]) byColony[c.id] = { name: c.name, apiaryName: a.name, byType: {} };
-        const t = extra.fuetterType;
-        const liter = parseFloat(extra.fuetterMenge) || 0;
-        const zuckerKg = liter * (SUGAR_PER_LITER[t] || 0);
-        if(!byColony[c.id].byType[t]) byColony[c.id].byType[t] = { liter: 0, zuckerKg: 0 };
-        byColony[c.id].byType[t].liter += liter;
-        byColony[c.id].byType[t].zuckerKg += zuckerKg;
-      });
-    }));
-  }));
+  const [voelker, entries] = await Promise.all([ladeAlleVoelker(), apiGet('./api/entries/all')]);
+  if(veraltet()) return;
+  const volkById = Object.fromEntries(voelker.map(c => [c.id, c]));
+  entries.forEach(e => {
+    const c = volkById[e.colonyId];
+    if(!c) return; // archiviertes Volk
+    const extra = requeueEntryExtra(e);
+    if(!extra.fuetterType) return;
+    const year = e.date ? parseInt(e.date.slice(0,4)) : 0;
+    if(year !== curYear) return;
+    if(!byColony[c.id]) byColony[c.id] = { name: c.name, apiaryName: c._apiaryName, byType: {} };
+    const t = extra.fuetterType;
+    const liter = parseFloat(extra.fuetterMenge) || 0;
+    const zuckerKg = liter * (SUGAR_PER_LITER[t] || 0);
+    if(!byColony[c.id].byType[t]) byColony[c.id].byType[t] = { liter: 0, zuckerKg: 0 };
+    byColony[c.id].byType[t].liter += liter;
+    byColony[c.id].byType[t].zuckerKg += zuckerKg;
+  });
 
   const colonyNames = Object.keys(byColony).sort((x, y) =>
     (byColony[x].name||'').localeCompare(byColony[y].name||'', 'de', {numeric:true}) ||
@@ -3767,9 +3924,12 @@ function fuetterLiterFor(fehlt, tierKey, tiersConfig) {
 }
 
 async function renderFuetterungsvorschlag() {
+  const veraltet = ansichtBeginnt();
   setHeader('Fütterungsvorschlag', true);
-  const apiaries = await apiGet('./api/apiaries');
-  const settingsObj = await apiGet('./api/settings').catch(()=>({}));
+  /* Einstellungen ohne Ersatzwerte laden: Mit den Standard-Staffeln weiterzuarbeiten, wuerde
+     beim naechsten Speichern die eigenen ueberschreiben. */
+  const [apiaries, settingsObj] = await Promise.all([apiGet('./api/apiaries'), apiGet('./api/settings')]);
+  if(veraltet()) return;
   const fmtKg = (n) => n.toFixed(1).replace('.',',');
 
   if(apiaries.length === 0){
@@ -3786,7 +3946,7 @@ async function renderFuetterungsvorschlag() {
   let lastGesamt = 0;
   const tiersConfig = loadFuetterTiers(settingsObj);
   let tiersDirty = false;
-  const saveTiers = () => api('POST','./api/settings',{fuetterTiers: JSON.stringify(tiersConfig)}).catch(()=>{});
+  const saveTiers = () => api('POST','./api/settings',{fuetterTiers: JSON.stringify(tiersConfig)});
   const updateSaveTiersBtn = () => {
     const btn = document.getElementById('btn-save-tiers');
     if(btn) btn.style.display = tiersDirty ? '' : 'none';
@@ -3879,6 +4039,7 @@ async function renderFuetterungsvorschlag() {
   const loadApiary = async(apiaryId) => {
     currentApiaryId = apiaryId;
     const colsData = await apiGet('./api/colonies?apiaryId=' + apiaryId);
+    if(veraltet() || currentApiaryId !== apiaryId) return; // inzwischen anderer Standort/andere Seite
     all = colsData.filter(c => !isBkName(c.name));
     all.sort((a,b) => a.name.localeCompare(b.name, 'de'));
     renderTable();
@@ -3904,6 +4065,7 @@ async function renderFuetterungsvorschlag() {
     const eligible = lastRows.filter(r => r.liter !== null && r.liter > 0);
     if(eligible.length === 0){ alert('Keine Völker mit einem Fütterungsvorschlag > 0 L vorhanden.'); return; }
     const typeOptions = FUETTER_TYPES_BY_GROUP[currentTier] || [];
+    const eintragIds = Object.fromEntries(eligible.map(r => [r.c.id, neueId()]));
     openModal('Fütterungsvorschlag übernehmen', `
       <div style="background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:8px;padding:.6rem .7rem;margin-bottom:.9rem">
         <label class="lbl" style="color:var(--warn-ink);font-weight:700;margin-bottom:.3rem">⚠️ Welche Fütterungsart wurde tatsächlich gemischt?</label>
@@ -3937,7 +4099,7 @@ async function renderFuetterungsvorschlag() {
         if(!confirm(`Wirklich für ${items.length} Völker "${chosenType}" eintragen? Diese Aktion kann nicht rückgängig gemacht werden.`)) { reenable(); return; }
         for(const it of items){
           await api('POST','./api/entries',{
-            colonyId: it.colonyId, type:'Fütterung', date: todayInput(), notes:'', food:'---', photos:[], obs:[],
+            neueId: eintragIds[it.colonyId], colonyId: it.colonyId, type:'Fütterung', date: todayInput(), notes:'', food:'---', photos:[], obs:[],
             obs_extra: { fuetterType: chosenType, fuetterMenge: String(it.menge) },
             createdAt: new Date().toISOString()
           });
@@ -3992,8 +4154,8 @@ async function renderFuetterungsvorschlag() {
     renderTierEditor();
     renderTable();
   };
-  document.getElementById('btn-save-tiers').onclick = () => {
-    saveTiers();
+  document.getElementById('btn-save-tiers').onclick = async () => {
+    await saveTiers();
     tiersDirty = false;
     updateSaveTiersBtn();
     showToast('✅ Bedingungen gespeichert');
@@ -4006,6 +4168,7 @@ async function renderFuetterungsvorschlag() {
 
   renderTierEditor();
   await loadApiary(currentApiaryId);
+  if(veraltet()) return;
   updateTakeoverBtn();
   if(fvCooldownUntil && new Date(fvCooldownUntil).getTime() > Date.now()){
     stopFvCooldownTimer();
@@ -4046,6 +4209,7 @@ function printFuetterungsvorschlagList(apiaryName, tierKey, rows, gesamt, fmtKg)
 }
 
 async function renderSirupCalc() {
+  const veraltet = ansichtBeginnt();
   setHeader('Zuckersirup-Rechner', true);
 
   app.innerHTML = `
@@ -4113,6 +4277,7 @@ async function renderSirupCalc() {
   const loadHistory = async() => {
     const list = await apiGet('./api/sirup_calc').catch(()=>[]);
     const histEl = document.getElementById('sirup-history');
+    if(veraltet() || !histEl) return;
     histEl.innerHTML = list.length===0 ? '<li class="card muted" style="justify-content:center">Noch keine Berechnungen</li>' : list.map(h=>{
       const ratioLabel = SIRUP_RATIOS[h.ratio]?.label || h.ratio;
       const desc = h.mode==='target'
@@ -4180,8 +4345,10 @@ function attachColonyLongPress(li, resolveColony, fromView){
 /* ---------- Gewicht ---------- */
 
 async function renderLastEntries() {
+  const veraltet = ansichtBeginnt();
   setHeader('Verlauf', true);
   const items = await apiGet('./api/entries/latest?limit='+(window._lastEntriesLimit||90));
+  if(veraltet()) return;
 
   app.innerHTML = `
     ${items.length === 0 ? emptyState('Keine Einträge','Es wurden noch keine Stockkarten-Einträge erfasst.') : `
@@ -4224,9 +4391,10 @@ async function renderLastEntries() {
 }
 
 async function renderVarroaCount() {
+  const veraltet = ansichtBeginnt();
   setHeader('Varroa Zählung', true);
-  const apiaries = await apiGet('./api/apiaries');
-  const settings = await apiGet('./api/settings').catch(()=>({}));
+  const [apiaries, settings] = await Promise.all([apiGet('./api/apiaries'), apiGet('./api/settings')]);
+  if(veraltet()) return;
   const autoNext = settings.varroaAutoNext === 'true';
 
   if(apiaries.length === 0){
@@ -4274,11 +4442,13 @@ async function renderVarroaCount() {
   const loadApiary = async(apiaryId) => {
     currentApiaryId = apiaryId;
     const colsData = await apiGet('./api/colonies?apiaryId=' + apiaryId);
+    if(veraltet() || currentApiaryId !== apiaryId) return; // inzwischen anderer Standort/andere Seite
     all = colsData.filter(c => !isBkName(c.name));
     all.sort((a,b) => a.name.localeCompare(b.name, 'de'));
 
     let varroaEntries = [];
     try { varroaEntries = await apiGet('./api/entries/varroa'); } catch(_) {}
+    if(veraltet() || currentApiaryId !== apiaryId) return;
     lastCountMap = {};
     varroaEntries.forEach(v => { if(!lastCountMap[v.colonyId]) lastCountMap[v.colonyId] = v; });
 
@@ -4290,7 +4460,7 @@ async function renderVarroaCount() {
     const c = all[idx];
     const infoText = document.getElementById('varroa-infotext')?.value || '';
     let varroaAuto = null; // automatische Zaehlung per Windelfoto (varroaAutoCount)
-    openModal(`Varroa Zählung – ${esc(c.name)}`, `
+    openModal(`Varroa Zählung – ${c.name}`, `
       <div class="photo-row" style="margin-top:0">
         <label class="btn btn-photo">📷 Windel fotografieren<input type="file" accept="image/*" capture="environment" class="varroa-auto-input" hidden></label>
         <label class="btn btn-photo btn-sm photo-btn-hd">🖼 Galerie<input type="file" accept="image/*" class="varroa-auto-input" hidden></label>
@@ -4299,21 +4469,23 @@ async function renderVarroaCount() {
       <label class="lbl">Anzahl gezählter Varroen</label>
       <input class="inp" name="varroaCount" type="number" min="0" inputmode="numeric" autofocus>
       <button type="button" class="obs-btn" id="btn-ants" style="margin-top:.7rem">🐜 Ameisen gesehen</button>
-    `, async(data, close) => {
+    `, async(data, close, neu) => {
+      if(data.varroaCount==='' && !confirm('Keine Zahl eingegeben – als 0 Milben speichern?')) return;
       let antsVal = false;
       const antsBtn = document.getElementById('btn-ants');
       if(antsBtn) antsVal = antsBtn.classList.contains('on');
       // .uploaded: bei einem Fehler danach und erneutem Speichern nicht doppelt hochladen
       const fotos = varroaAuto ? (varroaAuto.uploaded ||= await varroaAutoUpload(varroaAuto)) : [];
       await api('POST','./api/entries',{
-        colonyId: c.id, date: todayInput(), type: 'Varroa-Zählung',
-        notes: infoText, varroaCount: data.varroaCount || '0', varroaAnts: antsVal, photos: fotos
+        neueId: neu, colonyId: c.id, date: todayInput(), type: 'Varroa-Zählung',
+        notes: infoText, varroaCount: data.varroaCount || '0', varroaAnts: antsVal, photos: fotos,
+        createdAt: new Date().toISOString()
       });
       if(varroaAuto?.markUrl) URL.revokeObjectURL(varroaAuto.markUrl);
       close();
       const sub = document.getElementById('varroa-sub-'+c.id);
       lastCountMap[c.id] = { varroaCount: data.varroaCount||'0', date: todayInput(), varroaAnts: antsVal };
-      if(sub) sub.textContent = cardSub(c);
+      if(sub) sub.innerHTML = cardSub(c);
       if(autoNext) openForColony(editBackwards ? idx-1 : idx+1);
     });
     const antsBtn = document.getElementById('btn-ants');
@@ -4361,8 +4533,10 @@ async function renderVarroaCount() {
 }
 
 async function renderVarroaHistory() {
+  const veraltet = ansichtBeginnt();
   setHeader('Alle Varroa-Zählungen', true);
   let items = await apiGet('./api/entries/varroa');
+  if(veraltet()) return;
   items = items.filter(it => !isBkName(it.colonyName));
   items.sort((a,b) => {
     const byName = a.colonyName.localeCompare(b.colonyName, 'de');
@@ -4419,7 +4593,7 @@ async function renderVarroaHistory() {
 }
 
 function openVarroaEditModal(it) {
-  openModal(`Zählung bearbeiten – ${esc(it.colonyName)}`, `
+  openModal(`Zählung bearbeiten – ${it.colonyName}`, `
     <label class="lbl">Datum</label>
     <input class="inp" name="date" type="date" value="${esc(it.date)}">
     <label class="lbl" style="margin-top:.6rem">Anzahl gezählter Varroen</label>
@@ -4428,11 +4602,12 @@ function openVarroaEditModal(it) {
     <label class="lbl" style="margin-top:.6rem">Info-Text</label>
     <textarea class="inp" name="notes" rows="2">${esc(it.notes||'')}</textarea>
   `, async(data, close) => {
+    if(data.varroaCount==='' && !confirm('Keine Zahl eingegeben – als 0 Milben speichern?')) return;
     const antsBtn = document.getElementById('btn-ants-edit');
     const antsVal = antsBtn ? antsBtn.classList.contains('on') : false;
     await api('PUT','./api/entries/'+it.id, {
       ...it,
-      date: data.date, notes: data.notes,
+      date: data.date || it.date, notes: data.notes,
       varroaCount: data.varroaCount || '0', varroaAnts: antsVal
     });
     close();
@@ -4480,6 +4655,7 @@ function printVarroaList(items) {
 }
 
 async function renderGewicht() {
+  const veraltet = ansichtBeginnt();
   setHeader('Gewicht', true);
   /* Einmaliger Hinweis beim allerersten Besuch dieser Seite - erklaert den
      40-kg-Standard fuer neue Voelker und wo man ihn aendern kann. */
@@ -4489,19 +4665,13 @@ async function renderGewicht() {
       localStorage.setItem('imkerei-seen-gewicht-hint', '1');
     }
   }catch(_){}
-  const apiaries = await apiGet('./api/apiaries');
   const fmtKg = (n) => n.toFixed(1).replace('.',',');
-
-  let fullList = [];
-  await Promise.all(apiaries.map(async(a) => {
-    const colsData = await apiGet('./api/colonies?apiaryId=' + a.id);
-    colsData.forEach(c => { c._apiaryName = a.name; });
-    fullList = fullList.concat(colsData);
-  }));
+  const [apiaries, voelker, gewichtSettings] = await Promise.all([
+    apiGet('./api/apiaries'), ladeAlleVoelker(), apiGet('./api/settings')]);
+  if(veraltet()) return;
   // BK-Standorte ausschließen
-  fullList = fullList.filter(c => !isBkName(c._apiaryName));
+  const fullList = voelker.filter(c => !isBkName(c._apiaryName));
 
-  const gewichtSettings = await apiGet('./api/settings').catch(()=>({}));
   const savedApiaryId = gewichtSettings.gewichtApiaryFilter || '';
   let currentApiaryId = apiaries.some(a => a.id === savedApiaryId) ? savedApiaryId : '';
   const rundgangTage = parseInt(gewichtSettings.gewichtRundgangTage) || 4;
@@ -4608,6 +4778,7 @@ async function renderGewicht() {
     let idx = startIdx;
     let c = all[idx];
     let oldCur = NaN, hasOld = false;
+    let eintragId = neueId(), speichert = false;
 
     const back=document.createElement('div');
     back.className='modal-back modal-top';
@@ -4708,6 +4879,7 @@ async function renderGewicht() {
       if(newIdx<0 || newIdx>=all.length){ close(); return; }
       idx = newIdx;
       c = all[idx];
+      eintragId = neueId();
       oldCur = parseFloat(c.currentWeight);
       hasOld = !isNaN(oldCur);
       nameEl.textContent = c.name;
@@ -4731,6 +4903,7 @@ async function renderGewicht() {
     };
 
     const doSave = async()=>{
+      if(speichert) return;
       applyAutoKomma(t1input); applyAutoKomma(t2input);
       if(t1input.value.trim()==='') t1input.value='0';
       const t1 = parseDecimal(t1input.value), t2 = parseDecimal(t2input.value);
@@ -4741,22 +4914,30 @@ async function renderGewicht() {
       const totalStr = newWeight.toString();
       const t1raw = t1input.value, t2raw = t2input.value;
       const savedColony = c, savedOldCur = oldCur, savedHasOld = hasOld;
-      stepBtn.disabled=true;
+      stepBtn.disabled=true; speichert=true;
+      /* Nachgetragene aeltere Wiegung: nur in die Stockkarte, das aktuelle Gewicht bleibt */
+      const nichtAelter = !savedColony.currentWeightDate || entryDate >= savedColony.currentWeightDate;
       /* Fokus noch innerhalb der Tap-Geste zurueck auf Teilgewicht 1 setzen - danach
          folgen awaits, und ein focus() von dort aus bleibt am Handy wirkungslos. */
       t1input.focus();
       try{
         await api('POST','./api/entries',{
-          colonyId: savedColony.id, type:'Gewichtserfassung', date: entryDate, notes:'', photos:[], obs:[],
+          neueId: eintragId, colonyId: savedColony.id, type:'Gewichtserfassung', date: entryDate, notes:'', photos:[], obs:[],
           obs_extra: { gewicht: totalStr, teilgewicht1: t1raw, teilgewicht2: t2raw },
           createdAt: new Date().toISOString()
         });
-        await putColony(savedColony, {...savedColony, currentWeight: totalStr, currentWeightDate: entryDate});
-        savedColony.currentWeight = totalStr; savedColony.currentWeightDate = entryDate;
+        if(nichtAelter){
+          await putColony(savedColony, {...savedColony, currentWeight: totalStr, currentWeightDate: entryDate});
+          savedColony.currentWeight = totalStr; savedColony.currentWeightDate = entryDate;
+        }
       }catch(err){ stepBtn.disabled=false; return alert('Fehler: '+err.message); }
+      finally{ speichert=false; }
+      if(!back.isConnected){ renderList(); return; }
       renderList();
       let toastMsg = `<div style="font-size:1.3rem;font-weight:800;margin-bottom:.2rem">${esc(savedColony.name)}</div>✅ ${fmtKg(newWeight)} kg gespeichert`;
-      if(savedHasOld){
+      if(!nichtAelter){
+        toastMsg += `<div style="margin-top:.3rem;font-size:.78rem;font-weight:400;opacity:.85">Älteres Datum – nur in der Stockkarte, aktuelles Gewicht bleibt ${fmtKg(savedOldCur)} kg.</div>`;
+      } else if(savedHasOld){
         const diff = Math.round((newWeight-savedOldCur)*10)/10;
         const diffSign = diff>0?'+':(diff<0?'−':'±');
         toastMsg += `<div style="margin-top:.3rem;font-size:.78rem;font-weight:400;opacity:.85">Alt: ${fmtKg(savedOldCur)} kg → Neu: ${fmtKg(newWeight)} kg</div>
@@ -4880,6 +5061,13 @@ function applyManualTotalAdjustment(items, total){
       slot.price = Math.round((slot.price-take)*100)/100;
       remaining = Math.round((remaining-take)*100)/100;
     }
+  } else if(!nominal){
+    /* Alle Preise 0 (z. B. Geschenk mit Spende): Betrag gleichmaessig verteilen, eine
+       anteilige Verteilung waere eine Division durch 0. */
+    const je = Math.round(total/slots.length*100)/100;
+    slots.forEach((slot, idx) => {
+      slot.price = idx===slots.length-1 ? Math.round((total-je*(slots.length-1))*100)/100 : je;
+    });
   } else {
     const scale = total / nominal;
     let running = 0;
@@ -4935,13 +5123,15 @@ function inWJ(dateStr, wj){
 }
 
 async function renderVerkauf(){
+  const veraltet = ansichtBeginnt();
   setHeader('Finanzen', true);
   let [products, sales, costs, settings] = await Promise.all([
     apiGet('./api/honey_products'),
     apiGet('./api/honey_sales'),
     apiGet('./api/honey_costs'),
-    apiGet('./api/settings').catch(()=>({}))
+    apiGet('./api/settings')
   ]);
+  if(veraltet()) return;
   const stichtag = settings.verkaufStichtag || '06-01';
   const currentWJ = wjBounds(todayInput(), stichtag);
   const computeWJYears = () => {
@@ -5090,7 +5280,7 @@ async function renderVerkauf(){
       const rows = Array.from({length:count}, (_,i)=>`
         <label class="lbl" style="margin-top:${i===0?0:'.6rem'}">Sorte ${i+1}</label>
         <select class="inp" name="gs${i}"><option value="">–</option>${optsHTML}</select>`).join('');
-      openModal(`${esc(p.name)} – Sorten wählen`, rows, async (data, close) => {
+      openModal(`${p.name} – Sorten wählen`, rows, async (data, close) => {
         const chosen = Array.from({length:count}, (_,i)=>data['gs'+i]).filter(Boolean);
         if(chosen.length < count){ alert('Bitte für jede Position eine Sorte auswählen.'); return; }
         chosen.forEach(incQty);
@@ -5119,7 +5309,9 @@ async function renderVerkauf(){
       });
     });
 
-    document.getElementById('vk-save').onclick = async () => {
+    const verkaufId = neueId(), verkaufBtn = document.getElementById('vk-save');
+    verkaufBtn.onclick = async () => {
+      if(totalInput.value.trim() && isNaN(parseDecimal(totalInput.value))) return alert('Der Betrag ist keine gültige Zahl.');
       let items = activeProducts.filter(p=>qty[p.id]>0).map(p=>({productId:p.id, productName:p.name, qty:qty[p.id], unitPrice:p.price}));
       const total = parseDecimal(totalInput.value) || 0;
       if(items.length===0 && total<=0) return alert('Bitte mindestens ein Produkt antippen oder einen Betrag eingeben.');
@@ -5132,7 +5324,12 @@ async function renderVerkauf(){
         items = adj.items;
         if(adj.note) notes = notes ? `${notes}\n${adj.note}` : adj.note;
       }
-      const res = await api('POST','./api/honey_sales',{date,category,buyerName,items,total,notes});
+      verkaufBtn.disabled = true; // Doppeltipp = sonst zwei Verkäufe
+      let res;
+      try { res = await api('POST','./api/honey_sales',{neueId:verkaufId,date,category,buyerName,items,total,notes}); }
+      catch(err){ alert('Verkauf nicht gespeichert: '+err.message); return; }
+      finally { verkaufBtn.disabled = false; }
+      if(veraltet()) return showToast('✅ Verkauf gespeichert');
       sales.unshift({id:res.id,date,category,buyerName,items,total,notes,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString()});
       const groups = {};
       items.forEach(it=>{
@@ -5140,6 +5337,7 @@ async function renderVerkauf(){
         g.qty += it.qty; g.sum += it.qty*it.unitPrice;
       });
       const lines = Object.entries(groups).map(([name,g])=>`<div>${g.qty}× ${esc(name)} — ${fmtEUR(g.sum)}</div>`).join('');
+      if(activeTab!=='erfassen') return showToast('✅ Verkauf gespeichert');
       showToast(`✅ Verkauf gespeichert<div style="margin-top:.3rem">${lines}</div><div style="margin-top:.3rem"><strong>Gesamt: ${fmtEUR(total)}</strong></div>`, 6000, true);
       drawErfassen();
     };
@@ -5383,22 +5581,23 @@ async function renderVerkauf(){
       <div class="sale-item-row" data-idx="${idx}">
         <select class="inp sale-item-product" data-idx="${idx}">${optionsHTML(it.productId, it.productName)}</select>
         <input class="inp sale-item-qty" data-idx="${idx}" type="number" min="0" value="${it.qty}" title="Menge">
-        <input class="inp sale-item-price" data-idx="${idx}" type="text" inputmode="decimal" value="${fmtNum(it.unitPrice)}" title="Einzelpreis (€)">
+        <input class="inp sale-item-price" data-idx="${idx}" type="text" inputmode="decimal" value="${fmtGeld(it.unitPrice)}" title="Einzelpreis (€)">
         <button type="button" class="btn btn-ghost btn-sm sale-item-del" data-idx="${idx}">✕</button>
       </div>`).join('');
 
     openModal(`Verkauf bearbeiten — ${fmtDate(s.date)}`, `
       ${field('Datum','date',s.date,true,'date')}
-      ${selectField('Kategorie','category',s.category,VERKAUF_CATEGORIES.map(c=>[c,c]))}
+      ${selectField('Kategorie','category',s.category||'',[...(s.category?[]:[['','–']]), ...VERKAUF_CATEGORIES.map(c=>[c,c])])}
       <label class="lbl">Name</label>
       <input class="inp" name="buyerName" type="text" value="${esc(s.buyerName||'')}">
       <label class="lbl" style="margin-top:.6rem">Produkte</label>
       <div id="sale-items-list">${renderItemsList()}</div>
       <button type="button" class="btn btn-ghost btn-sm" id="sale-item-add">+ Produkt</button>
       <label class="lbl" style="margin-top:.6rem">Betrag (€)</label>
-      <input class="inp" id="sale-edit-total" name="total" type="text" inputmode="decimal" value="${fmtNum(s.total)}">
+      <input class="inp" id="sale-edit-total" name="total" type="text" inputmode="decimal" value="${fmtGeld(s.total)}">
       ${textareaField('Notiz','notes',s.notes)}
     `, async(data,close)=>{
+      if(data.total.trim() && isNaN(parseDecimal(data.total))) return alert('Der Betrag ist keine gültige Zahl.');
       const total = parseDecimal(data.total)||0;
       const payload = {date:data.date||s.date, category:data.category, buyerName:data.buyerName, items: items.filter(it=>it.productId), total, notes:data.notes};
       await api('PUT','./api/honey_sales/'+s.id, payload);
@@ -5418,7 +5617,7 @@ async function renderVerkauf(){
       if(!delta) return;
       const el = document.getElementById('sale-edit-total');
       if(!el) return;
-      el.value = fmtNum((parseDecimal(el.value)||0) + delta);
+      el.value = fmtGeld((parseDecimal(el.value)||0) + delta);
     };
     const wireItemRows = () => {
       itemsListRoot.querySelectorAll('.sale-item-product').forEach(sel=>{
@@ -5534,14 +5733,15 @@ async function renderVerkauf(){
       <label class="lbl">Lieferant</label>
       <input class="inp" name="supplier" type="text" value="${esc(c?c.supplier:'')}">
       <label class="lbl">Betrag (€)</label>
-      <input class="inp" name="amount" type="text" inputmode="decimal" value="${c?fmtNum(c.amount):''}">
+      <input class="inp" name="amount" type="text" inputmode="decimal" value="${c?fmtGeld(c.amount):''}">
       <label class="lbl">Notiz</label>
       <input class="inp" name="notes" type="text" value="${esc(c?c.notes:'')}">
-    `, async(data,close)=>{
+    `, async(data,close,neu)=>{
+      if(data.amount.trim() && isNaN(parseDecimal(data.amount))) return alert('Der Betrag ist keine gültige Zahl.');
       const amount = parseDecimal(data.amount)||0;
       const payload = {date:data.date||todayInput(), description:data.description, supplier:data.supplier, amount, notes:data.notes};
       if(isNew){
-        const res = await api('POST','./api/honey_costs', payload);
+        const res = await api('POST','./api/honey_costs', {...payload, neueId:neu});
         costs.unshift({id:res.id, ...payload, createdAt:new Date().toISOString(), updatedAt:new Date().toISOString()});
       } else {
         await api('PUT','./api/honey_costs/'+c.id, payload);
@@ -5592,6 +5792,8 @@ async function renderVerkauf(){
       const m = raw.match(/^(\d{1,2})\.(\d{1,2})\.?$/);
       if(!m) return alert('Bitte im Format TT.MM. eingeben, z. B. 01.06.');
       const dd = m[1].padStart(2,'0'), mm = m[2].padStart(2,'0');
+      /* 2025 = kein Schaltjahr: der 29.02. taugt nicht als jaehrlicher Stichtag */
+      if(+mm<1 || +mm>12 || +dd<1 || +dd>new Date(2025,+mm,0).getDate()) return alert('Dieses Datum gibt es nicht (jedes Jahr). Bitte z. B. 01.06. eingeben.');
       await api('POST','./api/settings',{verkaufStichtag: `${mm}-${dd}`});
       showToast('✅ Stichtag gespeichert');
       renderVerkauf();
@@ -5610,7 +5812,7 @@ async function renderVerkauf(){
       <label class="lbl">Name</label>
       <input class="inp" name="name" type="text" value="${esc(p?p.name:'')}" placeholder="z. B. Frühtracht 500g">
       <label class="lbl">Preis (€)</label>
-      <input class="inp" name="price" type="text" inputmode="decimal" value="${p?fmtNum(p.price):''}">
+      <input class="inp" name="price" type="text" inputmode="decimal" value="${p?fmtGeld(p.price):''}">
       <label class="lbl">Glasgröße (g, optional)</label>
       <input class="inp" name="sizeGrams" type="number" min="0" value="${p&&p.sizeGrams?p.sizeGrams:''}">
       <label class="lbl">Kategorie</label>
@@ -5633,8 +5835,9 @@ async function renderVerkauf(){
         <div class="muted" style="font-size:.85rem;margin-bottom:.3rem">Welche Produkte dürfen für dieses Geschenkset gewählt werden?</div>
         ${giftCandidates.map(c=>`<label class="check-item"><input type="checkbox" value="${esc(c.id)}" ${giftChecked.has(c.id)?'checked':''}><span>${esc(c.name)}</span></label>`).join('')}
       </div>
-    `, async(data,close)=>{
+    `, async(data,close,neu)=>{
       if(!data.name) return alert('Bitte einen Namen eingeben.');
+      if(data.price.trim() && isNaN(parseDecimal(data.price))) return alert('Der Preis ist keine gültige Zahl.');
       const colorEnabled = document.getElementById('vk-product-color-enabled').checked;
       const color = colorEnabled ? document.getElementById('vk-product-color-input').value : '';
       const kindVal = document.getElementById('vk-product-kind').value;
@@ -5643,7 +5846,7 @@ async function renderVerkauf(){
       if(giftSetVarieties && giftSetProductIds.length===0) return alert('Bitte mindestens ein Produkt für das Geschenkset auswählen.');
       const payload = { name:data.name, price:parseDecimal(data.price)||0, sizeGrams:parseInt(data.sizeGrams)||0, active: document.getElementById('vk-product-active').checked, color, kind: kindVal, giftSetVarieties, giftSetProductIds };
       if(isNew){
-        const res = await api('POST','./api/honey_products', payload);
+        const res = await api('POST','./api/honey_products', {...payload, neueId:neu});
         products.push({id:res.id, ...payload, sortOrder:products.length, createdAt:new Date().toISOString()});
       } else {
         await api('PUT','./api/honey_products/'+p.id, {...p, ...payload});
@@ -5731,8 +5934,10 @@ function printKostenList(filtered, wj, sum){
 
 /* ---------- Archiv ---------- */
 async function renderArchive() {
+  const veraltet = ansichtBeginnt();
   setHeader('Archiv',true);
   const list=await apiGet('./api/archive');
+  if(veraltet()) return;
   if(list.length===0){app.innerHTML=emptyState('Archiv ist leer','Archivierte Völker erscheinen hier.');return;}
   const groups={};
   for(const c of list){const y=(c.archivedAt||'').slice(0,4)||'Ohne Jahr';(groups[y]=groups[y]||[]).push(c);}
@@ -5764,10 +5969,13 @@ async function restoreColony(colonyId) {
 
 /* ---------- Einstellungen ---------- */
 async function renderSettings() {
+  const veraltet = ansichtBeginnt();
   setHeader('Einstellungen',true);
-  const scales=await apiGet('./api/scales');
-  const trachten=await apiGet('./api/trachten');
-  const apiaries=await apiGet('./api/apiaries');
+  /* Einstellungen VOR dem Aufbau laden. Schlaegt das fehl, erscheint die Fehlermeldung statt
+     eines Formulars mit Standardwerten - das haette beim Speichern alles ueberschrieben. */
+  const [scales,trachten,apiaries,einst]=await Promise.all([
+    apiGet('./api/scales'), apiGet('./api/trachten'), apiGet('./api/apiaries'), apiGet('./api/settings')]);
+  if(veraltet()) return;
   const settingsSection = (id,title,body) => `<details class="settings-section" data-sec="${id}">
       <summary class="section-h">${title}</summary>
       <div class="settings-section-body">${body}</div>
@@ -5781,7 +5989,7 @@ async function renderSettings() {
     <div class="settings-group-label first">Betrieb</div>
     ${settingsSection('betrieb','Name &amp; Logo',`
       <label class="lbl">Betriebsname (wird oben angezeigt)</label>
-      <input class="inp" id="apiary-name-input" type="text" placeholder="z. B. Imkerei Frerichs" value="">
+      <input class="inp" id="apiary-name-input" type="text" placeholder="z. B. Imkerei Mustermann" value="">
       <label class="lbl" style="margin-top:1rem">Betriebslogo</label>
       <div id="logo-preview-wrap" style="margin:.3rem 0;display:none">
         <img id="logo-preview" src="./api/logo" style="max-height:60px;max-width:200px;object-fit:contain"
@@ -6091,8 +6299,9 @@ async function renderSettings() {
       alert('Logo gelöscht.');
     }catch(err){alert('Fehler: '+err.message);}
   };
-  // Zucht-Einstellungen laden
-  apiGet('./api/settings').then(s => {
+  // Gespeicherte Werte eintragen
+  {
+    const s = einst;
     const sd = document.getElementById('schlupf-days');
     const ed = document.getElementById('eilage-days');
     if(sd) sd.value = s.schlupfDays || '11';
@@ -6115,7 +6324,7 @@ async function renderSettings() {
     if(dsd) dsd.value = s.demareeShowDays || '40';
     const kfsd = document.getElementById('kaefigung-frei-show-days');
     if(kfsd) kfsd.value = s.kaefigungFreiShowDays || '60';
-  }).catch(()=>{});
+  }
 
   const nameInp = document.getElementById('apiary-name-input');
   if(nameInp) nameInp.value = getApiaryName();
@@ -6177,7 +6386,8 @@ async function renderSettings() {
   });
   document.querySelectorAll('[data-edit-scale]').forEach((b)=>{ const s=scales.find((x)=>x.id===b.dataset.editScale); b.onclick=()=>scaleForm(s,()=>renderSettings()); });
   // Alle-Völker Konfiguration laden
-  apiGet('./api/settings').then(s=>{
+  {
+    const s=einst;
     const allColsCfg=getAllCols(s);
     document.querySelectorAll('.all-col-chk').forEach(chk=>{ chk.checked=!!allColsCfg[chk.dataset.key]; });
     /* Position + Ausblenden stecken in EINEM Auswahlfeld ("Ausgeblendet" = homeBtn_<key>=false) */
@@ -6208,7 +6418,7 @@ async function renderSettings() {
     if(ghostChk){ ghostChk.checked=!!s.btnGhostColor; ghostInp.value=s.btnGhostColor||'#ffffff'; ghostInp.style.display=s.btnGhostColor?'':'none'; }
     const primaryChk=document.getElementById('btn-primary-color-chk'), primaryInp=document.getElementById('btn-primary-color-inp');
     if(primaryChk){ primaryChk.checked=!!s.btnPrimaryColor; primaryInp.value=s.btnPrimaryColor||'#ffd43b'; primaryInp.style.display=s.btnPrimaryColor?'':'none'; }
-  }).catch(()=>{});
+  }
   /* Farbfeld antippen = eigene Farbe, "Zurücksetzen" = wieder Standardfarbe.
      data-custom merkt sich, ob eine eigene Farbe gesetzt ist. */
   document.querySelectorAll('.home-btn-color-inp').forEach(inp=>{
@@ -6243,6 +6453,7 @@ async function renderSettings() {
      der hat wegen der Rueckfrage einen eigenen Handler). */
   function collectSettingsPayload(){
     const payload={};
+    payload.betriebsname=(document.getElementById('apiary-name-input')?.value||'').trim();
     // Zucht-Einstellungen
     const sd=document.getElementById('schlupf-days')?.value;
     const ed=document.getElementById('eilage-days')?.value;
@@ -6323,14 +6534,17 @@ async function renderSettings() {
      der Seite sofort gespeichert (go() ruft dafuer window._leaveGuard auf).
      Ausgenommen: Datei-Felder, die Sammelfarbe (wirkt erst ueber ihren Button)
      und Felder mit eigener Logik (data-own-save). */
-  let settingsSaveTimer=null;
+  let settingsSaveTimer=null, gespeichert={};
   async function saveSettingsNow(){
     clearTimeout(settingsSaveTimer); settingsSaveTimer=null;
-    const nameInpV=document.getElementById('apiary-name-input');
-    if(nameInpV?.value.trim()) setApiaryName(nameInpV.value.trim());
-    const payload=collectSettingsPayload();
+    /* Nur geaenderte Werte schicken: So ueberschreibt eine laenger offene Seite nicht, was
+       inzwischen auf einem anderen Geraet eingestellt wurde. */
+    const stand=collectSettingsPayload(), payload={};
+    for(const [k,v] of Object.entries(stand)) if(gespeichert[k]!==v) payload[k]=v;
+    if(!Object.keys(payload).length) return;
     try{
-      if(Object.keys(payload).length) await api('POST','./api/settings',payload);
+      await api('POST','./api/settings',payload);
+      Object.assign(gespeichert,payload);
       await loadSettings();
       updateBottomNav();
       showToast('Gespeichert ✓',1200);
@@ -6362,23 +6576,11 @@ async function renderSettings() {
   });
   const ts=$('#theme-select'); ts.value=currentTheme(); ts.onchange=()=>applyTheme(ts.value);
   const hrNrsToggle=document.getElementById('toggle-hr-nrs');
-  if(hrNrsToggle){
-    apiGet('./api/settings').then(s => {
-      hrNrsToggle.checked = (s.showHrNrs !== 'false');
-    }).catch(()=>{ hrNrsToggle.checked = true; });
-  }
+  if(hrNrsToggle) hrNrsToggle.checked=(einst.showHrNrs!=='false');
   const autoKommaToggle=document.getElementById('toggle-auto-komma');
-  if(autoKommaToggle){
-    apiGet('./api/settings').then(s => {
-      autoKommaToggle.checked = (s.autoKomma !== 'false');
-    }).catch(()=>{ autoKommaToggle.checked = true; });
-  }
+  if(autoKommaToggle) autoKommaToggle.checked=(einst.autoKomma!=='false');
   const showSearchToggle=document.getElementById('toggle-show-search');
-  if(showSearchToggle){
-    apiGet('./api/settings').then(s => {
-      showSearchToggle.checked = (s.showSearch !== 'false');
-    }).catch(()=>{ showSearchToggle.checked = true; });
-  }
+  if(showSearchToggle) showSearchToggle.checked=(einst.showSearch!=='false');
   /* Systemupdates: nur auf einem Raspberry Pi sichtbar. Einstellungen liegen in der
      settings-Tabelle (sysAutoNeustart/sysIntervallWochen), der Status kommt vom
      root-Skript ueber /api/systemupdate. */
@@ -6386,7 +6588,7 @@ async function renderSettings() {
     try{
       const d=await apiGet('./api/systemupdate');
       if(!d || !d.pi) return;
-      const s=await apiGet('./api/settings').catch(()=>({}));
+      const s=einst;
       const autoEl=document.getElementById('sysupd-auto'), intEl=document.getElementById('sysupd-intervall');
       autoEl.checked=(s.sysAutoNeustart!=='false');
       intEl.value=['4','8','12'].includes(s.sysIntervallWochen)?s.sysIntervallWochen:'4';
@@ -6415,25 +6617,14 @@ async function renderSettings() {
     }catch(_){}
   })();
   const zugangToggleLoad=document.getElementById('toggle-zugangsschutz');
-  if(zugangToggleLoad){
-    apiGet('./api/settings').then(s => {
-      zugangToggleLoad.checked = (s.zugangDeaktiviert !== 'true');
-    }).catch(()=>{ zugangToggleLoad.checked = true; });
-  }
+  if(zugangToggleLoad) zugangToggleLoad.checked=(einst.zugangDeaktiviert!=='true');
   const varroaAutoNextToggle=document.getElementById('toggle-varroa-autonext');
-  if(varroaAutoNextToggle){
-    apiGet('./api/settings').then(s => {
-      varroaAutoNextToggle.checked = (s.varroaAutoNext === 'true');
-    }).catch(()=>{ varroaAutoNextToggle.checked = false; });
-  }
+  if(varroaAutoNextToggle) varroaAutoNextToggle.checked=(einst.varroaAutoNext==='true');
   const varroaFotoToggle=document.getElementById('toggle-varroa-foto');
-  if(varroaFotoToggle){
-    apiGet('./api/settings').then(s => {
-      varroaFotoToggle.checked = (s.varroaFotoSpeichern !== 'false'); // Standard: an
-    }).catch(()=>{ varroaFotoToggle.checked = true; });
-  }
-  // Aktions- und Beobachtungs-Buttons: Checkbox-Zustand laden (Default: alle an)
-  apiGet('./api/settings').then(s=>{
+  if(varroaFotoToggle) varroaFotoToggle.checked=(einst.varroaFotoSpeichern!=='false');
+  // Aktions- und Beobachtungs-Buttons: Checkbox-Zustand (Default: alle an)
+  {
+    const s=einst;
     document.querySelectorAll('.action-btn-chk').forEach(chk=>{
       const stored = s['actionBtn_'+chk.dataset.key];
       chk.checked = ACTION_BTN_DEFAULT_OFF.has(chk.dataset.key) ? (stored === 'true') : (stored !== 'false');
@@ -6441,10 +6632,14 @@ async function renderSettings() {
     document.querySelectorAll('.obs-btn-chk').forEach(chk=>{
       chk.checked = (s['obsBtn_'+chk.dataset.key] !== 'false');
     });
-  }).catch(()=>{});
+  }
+  /* Ausgangsstand: Alles steht jetzt im Formular, gespeichert wird nur, was davon abweicht */
+  gespeichert=collectSettingsPayload();
+  /* Betriebsname bisher nur im Browser gespeichert: beim naechsten Speichern mit uebernehmen */
+  gespeichert.betriebsname=einst.betriebsname;
   $('#import-input').onchange=async(ev)=>{
     const file=ev.target.files[0]; if(!file) return;
-    if(!confirm('Backup importieren? Vorhandene Daten werden ersetzt.')) return;
+    if(!confirm('Backup importieren? Vorhandene Daten werden ersetzt.')){ ev.target.value=''; return; }
     try{
       const istZip = /\.zip$/i.test(file.name) || /^application\/(x-)?zip/i.test(file.type);
       if(istZip) await api('POST','./api/restore',file,'application/zip');
@@ -6452,6 +6647,7 @@ async function renderSettings() {
       alert('Backup importiert.'); go('apiaries');
     }
     catch(err){alert('Import fehlgeschlagen: '+err.message);}
+    finally{ ev.target.value=''; } // sonst loest dieselbe Datei beim zweiten Versuch nichts aus
   };
 }
 
@@ -6461,12 +6657,12 @@ async function renderSettings() {
 function trachtForm(existing, onSaved, onDeleted) {
   openModal(existing?'Tracht bearbeiten':'Neue Tracht',
     field('Name','name',existing?.name,true),
-    async(data,close)=>{
+    async(data,close,neu)=>{
       const name = data.name.trim();
       if(!name) return alert('Bitte einen Namen eingeben.');
       let id = existing?.id;
       if(existing) await api('PUT','./api/trachten/'+existing.id,{name});
-      else { const res = await api('POST','./api/trachten',{name}); id = res.id; }
+      else { const res = await api('POST','./api/trachten',{name, neueId:neu}); id = res.id; }
       close();
       if(onSaved) onSaved(id, name);
     },
@@ -6480,7 +6676,7 @@ function trachtForm(existing, onSaved, onDeleted) {
 function scaleForm(existing, after) {
   openModal(existing?'Waage bearbeiten':'Neue Waage',`
     ${field('Name','name',existing?.name,true)}${field('URL (http://...)','url',existing?.url)}${textareaField('Notizen','notes',existing?.notes)}`,
-    async(data,close)=>{ if(!data.name.trim()) return alert('Bitte einen Namen eingeben.'); if(existing) await api('PUT','./api/scales/'+existing.id,data); else await api('POST','./api/scales',data); close(); if(after) after(); },
+    async(data,close,neu)=>{ if(!data.name.trim()) return alert('Bitte einen Namen eingeben.'); if(existing) await api('PUT','./api/scales/'+existing.id,data); else await api('POST','./api/scales',{...data, neueId:neu}); close(); if(after) after(); },
     existing?async(close)=>{ if(!confirm('Waage löschen?')) return; await api('DELETE','./api/scales/'+existing.id); close(); if(after) after(); }:null);
 }
 
@@ -6504,7 +6700,10 @@ function textareaField(label,name,val){
   return `<label class="lbl">${esc(label)}</label><textarea class="inp" name="${name}" rows="3">${esc(val??'')}</textarea>`;
 }
 function selectField(label,name,val,options){
-  return `<label class="lbl">${esc(label)}</label><select class="inp" name="${name}">${options.map(([v,t])=>`<option value="${esc(v)}" ${v===val?'selected':''}>${esc(t)}</option>`).join('')}</select>`;
+  /* Gespeicherter Wert, den es in der Auswahl nicht (mehr) gibt: anzeigen und behalten,
+     sonst ersetzt ihn der Browser beim Speichern still durch die erste Option. */
+  if(val!=null && val!=='' && !options.some(([v])=>String(v)===String(val))) options=[...options,[val,val]];
+  return `<label class="lbl">${esc(label)}</label><select class="inp" name="${name}">${options.map(([v,t])=>`<option value="${esc(v)}" ${String(v)===String(val??'')?'selected':''}>${esc(t)}</option>`).join('')}</select>`;
 }
 
 /* ---------- Honigraum-Editor (Punkt 4: Sortierung + Nummer editieren) ---------- */
@@ -6551,19 +6750,19 @@ function wireHR(colony) {
   draw();
 }
 
-/* Merkt sich die Werte benannter Formularfelder beim Öffnen, um beim
-   Schließen über X/Hintergrund zu erkennen, ob ungespeichert geändert wurde. */
+/* Abdruck des Formularinhalts, um beim Schliessen zu erkennen, ob ungespeichert geaendert
+   wurde: Felder, Haken, Beobachtungs-/Aktions-Knoepfe, Schwarmzellen-Zaehler und Fotos. */
 function snapshotFormValues(form){
-  const d={};
-  form.querySelectorAll('input[name],select[name],textarea[name]').forEach((el)=>{
-    d[el.name]=(el.type==='checkbox'||el.type==='radio')?el.checked:el.value;
-  });
-  return d;
+  return JSON.stringify([...form.querySelectorAll('input,select,textarea,.obs-btn,.cnt-val,.photo-grid img')].map((el)=>{
+    if(el.type==='file') return '';
+    if(el.type==='checkbox'||el.type==='radio') return el.checked;
+    if(el.tagName==='IMG') return el.getAttribute('src');
+    if(el.tagName==='BUTTON') return el.classList.contains('on')+el.textContent;
+    return el.tagName==='SPAN' ? el.textContent : el.value;
+  }));
 }
-function formIsDirty(form,initial){
-  const cur=snapshotFormValues(form);
-  return Object.keys(cur).some(k=>cur[k]!==initial[k]);
-}
+function formIsDirty(form,initial){ return snapshotFormValues(form)!==initial; }
+/* onSave(data, close, neueIdFuerPost): die ID bleibt fuer dieses Formular immer gleich, siehe neueId(). */
 function openModal(title,bodyHTML,onSave,onDelete,noBackdropClose=false){
   const back=document.createElement('div');
   back.className='modal-back';
@@ -6574,10 +6773,14 @@ function openModal(title,bodyHTML,onSave,onDelete,noBackdropClose=false){
     <button type="button" class="btn btn-primary" id="m-save">Speichern</button></div></div>`;
   document.body.appendChild(back);
   const form=back.querySelector('.modal-body');
-  const initialValues=snapshotFormValues(form);
-  const close=()=>back.remove();
+  const formId=neueId();
+  const fotos=back._fotos={laufend:0, zaehlt:0, fehler:0};
+  /* Erst merken, wenn der Aufrufer sein Formular fertig verdrahtet hat (Fotos, Honigraeume ...) */
+  let initialValues=snapshotFormValues(form);
+  queueMicrotask(()=>{ initialValues=snapshotFormValues(form); });
+  const close=()=>{ back.remove(); ladeNeuWennFaellig(); };
   const closeGuarded=()=>{
-    if(formIsDirty(form,initialValues) && !confirm('Ohne zu speichern schließen?')) return;
+    if((fotos.laufend>0 || formIsDirty(form,initialValues)) && !confirm('Ohne zu speichern schließen?')) return;
     close();
   };
   back.querySelector('.modal-close').onclick=closeGuarded;
@@ -6587,13 +6790,28 @@ function openModal(title,bodyHTML,onSave,onDelete,noBackdropClose=false){
     const inp=form.querySelector(`input[name="${b.dataset.clear}"]`);
     if(inp) inp.value='';
   });
-  back.querySelector('#m-save').onclick=async(ev)=>{
-    const data={};
-    form.querySelectorAll('input[name],select[name],textarea[name]').forEach((el)=>{data[el.name]=el.value;});
-    ev.target.disabled=true;
-    try{await onSave(data,close);}
+  const saveBtn=back.querySelector('#m-save');
+  /* Enter in einem Feld = Speichern. Ohne das schickte der Browser das Formular selbst ab
+     und lud die Seite neu - die Eingabe war weg. */
+  form.addEventListener('submit',(e)=>{ e.preventDefault(); saveBtn.click(); });
+  saveBtn.onclick=async()=>{
+    saveBtn.disabled=true;
+    try{
+      if(fotos.laufend>0){
+        const text=saveBtn.textContent, fehlerVorher=fotos.fehler, zaehlt=fotos.zaehlt>0;
+        saveBtn.textContent=zaehlt?'Zählung läuft …':'Foto lädt …';
+        while(fotos.laufend>0) await new Promise((r)=>setTimeout(r,100));
+        saveBtn.textContent=text;
+        if(!back.isConnected) return;
+        if(fotos.fehler>fehlerVorher) return;
+        if(zaehlt){ showToast('🔍 Zählung fertig – bitte Zahl prüfen und dann speichern.',4000); return; }
+      }
+      const data={};
+      form.querySelectorAll('input[name],select[name],textarea[name]').forEach((el)=>{data[el.name]=el.value;});
+      await onSave(data,close,formId);
+    }
     catch(err){alert('Fehler: '+err.message);}
-    finally{ev.target.disabled=false;}
+    finally{saveBtn.disabled=false;}
   };
   if(onDelete) back.querySelector('#m-del').onclick=async(ev)=>{
     ev.target.disabled=true;
@@ -6636,7 +6854,8 @@ if('serviceWorker' in navigator){
   navigator.serviceWorker.addEventListener('controllerchange',()=>{
     if(_swRefreshing) return;
     _swRefreshing=true;
-    window.location.reload();
+    _neuLadenFaellig=true;
+    ladeNeuWennFaellig();
   });
 }
 render().then(()=>checkDueReminders());
