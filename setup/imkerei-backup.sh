@@ -51,7 +51,16 @@ copy_to_usb() {
         echo "Backup liegt bereits auf dem USB-Stick: $USB_MOUNT/$archive_name"
         return 0
     fi
-    cp "$archive" "$USB_MOUNT/$archive_name"
+    # Erst unter anderem Namen, dann umbenennen: ein voller oder abgezogener
+    # Stick hinterlaesst sonst ein halbes Archiv, das wie ein gutes aussieht.
+    rm -f "$USB_MOUNT"/.imkerei-backup-*.teil
+    if ! cp "$archive" "$USB_MOUNT/.$archive_name.teil"; then
+        rm -f "$USB_MOUNT/.$archive_name.teil"
+        echo "FEHLER: Kopie auf den USB-Stick fehlgeschlagen (Stick voll?) - das lokale Backup ist vorhanden." >&2
+        python3 "$ROTATE_SCRIPT" "$USB_MOUNT" "$MAX_BACKUPS"
+        return 1
+    fi
+    mv "$USB_MOUNT/.$archive_name.teil" "$USB_MOUNT/$archive_name"
     echo "Backup zusaetzlich auf USB-Stick kopiert: $USB_MOUNT/$archive_name"
     python3 "$ROTATE_SCRIPT" "$USB_MOUNT" "$MAX_BACKUPS"
 }
@@ -75,7 +84,21 @@ timestamp="$(date +%Y-%m-%d-%H%M%S)"
 archive_name="imkerei-backup-$timestamp.tar.gz"
 archive="$DEST_DIR/$archive_name"
 
-tar czf "$archive" -C "$(dirname "$SRC_DIR")" "$(basename "$SRC_DIR")"
+# Erst in eine Hilfsdatei, dann umbenennen - ein abgebrochenes Archiv (Karte
+# voll, Lesefehler) darf nie als neuestes Backup dastehen. tar-Exit 1 heisst nur
+# "Datei hat sich beim Lesen geaendert" (App laeuft weiter) - Archiv ist brauchbar.
+rm -f "$DEST_DIR"/.imkerei-backup-*.teil
+teil="$DEST_DIR/.$archive_name.teil"
+tar_rc=0
+tar czf "$teil" -C "$(dirname "$SRC_DIR")" "$(basename "$SRC_DIR")" || tar_rc=$?
+if [ "$tar_rc" -gt 1 ]; then
+    rm -f "$teil"
+    echo "FEHLER: Backup fehlgeschlagen (tar-Fehler $tar_rc, Speicher voll?) - kein neues Archiv angelegt." >&2
+    # Trotzdem aufraeumen: ueberzaehlige alte Archive koennen den Platz belegen.
+    python3 "$ROTATE_SCRIPT" "$DEST_DIR" "$MAX_BACKUPS"
+    exit 1
+fi
+mv "$teil" "$archive"
 echo "Backup erstellt (lokal): $archive"
 [ -n "$fingerprint" ] && printf '%s\n' "$fingerprint" > "$FINGERPRINT_FILE"
 

@@ -81,6 +81,9 @@ else
     exit 1
 fi
 OWNER="${SUDO_USER:-}"
+# Hauptgruppe des Benutzers - heisst nicht immer wie er selbst (z. B. "users").
+OWNER_GROUP=""
+if [ -n "$OWNER" ]; then OWNER_GROUP="$(id -gn "$OWNER")"; fi
 NEW_HOSTNAME="beetown"
 DEFAULT_PI_HOSTNAME="raspberrypi"
 
@@ -99,19 +102,6 @@ for f in imkerei.service \
 done
 
 # ---------------------------------------------------------------------------
-log "Warte auf Internetverbindung"
-tries=0
-while ! curl -s --max-time 5 -o /dev/null http://deb.debian.org; do
-    tries=$((tries + 1))
-    waited=$((tries * 10))
-    echo "Kein Internet verfuegbar (Versuch $tries, seit ${waited}s wartend) - erneuter Versuch in 10 Sekunden..."
-    sleep 10
-done
-echo "Internetverbindung erkannt. Warte kurz, bis DNS/Routing sich stabilisiert hat..."
-sleep 5
-
-# ---------------------------------------------------------------------------
-log "Systemupdate (kann einige Minuten dauern)"
 export DEBIAN_FRONTEND=noninteractive
 
 # Alle apt-get-Aufrufe in diesem Skript warten bis zu 10 Min. auf die dpkg-Sperre,
@@ -124,6 +114,28 @@ export DEBIAN_FRONTEND=noninteractive
 # "EOF on stdin at conffile prompt" scheitern und set -e den Lauf abbrechen.
 apt-get() { command apt-get -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"; }
 
+log "Warte auf Internetverbindung"
+# Ohne curl (minimales Debian, Dateien per SFTP kopiert) wuerde die Schleife
+# unten endlos "Kein Internet" melden, obwohl das Netz laengst da ist.
+if ! curl --version >/dev/null 2>&1; then
+    echo "curl fehlt - wird zuerst installiert."
+    { apt-get update && apt-get install -y curl; } || {
+        echo "FEHLER: curl fehlt und liess sich nicht installieren (Internetverbindung pruefen)."
+        exit 1
+    }
+fi
+tries=0
+while ! curl -s --max-time 5 -o /dev/null http://deb.debian.org; do
+    tries=$((tries + 1))
+    waited=$((tries * 10))
+    echo "Kein Internet verfuegbar (Versuch $tries, seit ${waited}s wartend) - erneuter Versuch in 10 Sekunden..."
+    sleep 10
+done
+echo "Internetverbindung erkannt. Warte kurz, bis DNS/Routing sich stabilisiert hat..."
+sleep 5
+
+# ---------------------------------------------------------------------------
+log "Systemupdate (kann einige Minuten dauern)"
 apt_tries=0
 until apt-get update; do
     apt_tries=$((apt_tries + 1))
@@ -136,6 +148,9 @@ until apt-get update; do
 done
 
 apt-get -y upgrade
+# Auf einem minimalen Debian nicht immer vorhanden; App, Portal und die
+# Port-Pruefung (ss) weiter unten brauchen sie.
+apt-get install -y python3 curl iproute2
 
 # Automatische Sicherheitsupdates - NUR auf dem Raspberry Pi (ein Linux-Server
 # wird vom Betreiber selbst gepflegt). Nutzer einer unbeaufsichtigten Pi-Box
@@ -248,12 +263,18 @@ log "BeeTown-App-Verzeichnis einrichten (/opt/imkerei)"
 id -u imkerei >/dev/null 2>&1 || useradd --system --home /opt/imkerei --shell /usr/sbin/nologin imkerei
 
 mkdir -p /opt/imkerei/data
-cp "$APP_SRC_DIR/server.py" /opt/imkerei/server.py
-rm -rf /opt/imkerei/static
+# Erst vollstaendig neben das Alte kopieren, dann tauschen: Ist der Datentraeger
+# voll oder faellt der Strom aus, bleibt die bisherige App lauffaehig.
+rm -rf /opt/imkerei/static.neu /opt/imkerei/static.alt
+cp "$APP_SRC_DIR/server.py" /opt/imkerei/server.py.neu
 # -L: falls static im Projekt selbst noch als Symlink gepflegt wird, hier
 # immer echte Dateien kopieren statt eines (auf dem Zielsystem ungueltigen)
 # Symlinks.
-cp -rL "$APP_SRC_DIR/static" /opt/imkerei/static
+cp -rL "$APP_SRC_DIR/static" /opt/imkerei/static.neu
+if [ -e /opt/imkerei/static ]; then mv /opt/imkerei/static /opt/imkerei/static.alt; fi
+mv /opt/imkerei/static.neu /opt/imkerei/static
+mv -f /opt/imkerei/server.py.neu /opt/imkerei/server.py
+rm -rf /opt/imkerei/static.alt
 cp "$SCRIPT_DIR/imkerei.service" /opt/imkerei/imkerei.service
 
 # Standard-Logo nur beim allerersten Einrichten setzen, damit ein später über
@@ -270,7 +291,7 @@ if [ -n "$OWNER" ]; then
     # Updates per FTP/SFTP ohne Berechtigungs-Umwege moeglich sind. data/
     # bleibt beim Dienst-Benutzer imkerei, weil dort zur Laufzeit
     # geschrieben wird (Datenbank, Fotos).
-    chown -R "$OWNER:$OWNER" /opt/imkerei
+    chown -R "$OWNER:$OWNER_GROUP" /opt/imkerei
     chown -R imkerei:imkerei /opt/imkerei/data
 fi
 
@@ -320,7 +341,7 @@ fi
 # Fritzbox/WireGuard-Anleitung ist app-unabhaengig, siehe "_shared" im
 # gemeinsamen Portal.
 cp -rn "$SCRIPT_DIR/hilfe-bilder/." /opt/setup-portal/hilfe-bilder/_shared/ 2>/dev/null || true
-[ -n "$OWNER" ] && chown -R "$OWNER:$OWNER" /opt/setup-portal/hilfe-bilder/_shared
+[ -n "$OWNER" ] && chown -R "$OWNER:$OWNER_GROUP" /opt/setup-portal/hilfe-bilder/_shared
 
 # Migration: eine von einer frueheren install.sh-Version installierte
 # eigenstaendige BeeTown-Setup-Seite ablösen. Eigene Auto-Update-Einstellung
@@ -349,7 +370,7 @@ cp "$SCRIPT_DIR/imkerei-backup.sh" /opt/backup-scripts/
 cp "$SCRIPT_DIR/imkerei-backup-rotate.py" /opt/backup-scripts/
 cp "$SCRIPT_DIR/imkerei-backup-fingerprint.py" /opt/backup-scripts/
 chmod +x /opt/backup-scripts/imkerei-backup.sh
-[ -n "$OWNER" ] && chown -R "$OWNER:$OWNER" /opt/backup-scripts
+[ -n "$OWNER" ] && chown -R "$OWNER:$OWNER_GROUP" /opt/backup-scripts
 
 cp "$SCRIPT_DIR/imkerei-backup.service" /etc/systemd/system/imkerei-backup.service
 cp "$SCRIPT_DIR/imkerei-backup.timer" /etc/systemd/system/imkerei-backup.timer
@@ -401,17 +422,24 @@ LANDING_PORT="$(grep -oP '^SETUP_PORTAL_LANDING_PORT=\K[0-9]+' /etc/default/setu
 log "Pruefe Port 8080 fuer BeeTown"
 # Gleiche Logik wie bei Port 80 oben: auf einem Linux-Server koennte 8080
 # schon von einer anderen Anwendung belegt sein.
+# Nur die Port-Zeile anfassen - eigene Eintraege in der Datei bleiben stehen.
+setze_app_port() {
+    local datei=/etc/default/imkerei rest=""
+    if [ -f "$datei" ]; then rest="$(grep -v '^IMKEREI_PORT=' "$datei" || true)"; fi
+    if [ -n "$rest" ]; then printf '%s\n' "$rest" > "$datei"; else rm -f "$datei"; fi
+    if [ -n "$1" ]; then echo "IMKEREI_PORT=$1" >> "$datei"; fi
+}
 APP_PID="$(systemctl show -p MainPID --value imkerei.service 2>/dev/null || echo 0)"
 PORT8080_PID="$(ss -H -ltnp "sport = :8080" 2>/dev/null | grep -oP 'pid=\K[0-9]+' | head -1 || true)"
 
 if [ -z "$PORT8080_PID" ] || { [ "$PORT8080_PID" = "$APP_PID" ] && [ "$APP_PID" != "0" ]; }; then
     APP_PORT=8080
     echo "Port 8080 ist frei (oder bereits durch BeeTown selbst belegt) - BeeTown laeuft dort."
-    rm -f /etc/default/imkerei
+    setze_app_port ""
 else
     APP_PORT=8083
     echo "Port 8080 ist von einem anderen Prozess belegt (PID $PORT8080_PID) - BeeTown laeuft stattdessen auf Port $APP_PORT."
-    echo "IMKEREI_PORT=$APP_PORT" > /etc/default/imkerei
+    setze_app_port "$APP_PORT"
 fi
 
 # ---------------------------------------------------------------------------
@@ -511,7 +539,18 @@ echo
 systemctl list-timers imkerei-backup.timer --no-pager || true
 echo
 echo "App-Test:"
-curl -s "localhost:$APP_PORT/api/apiaries" && echo || echo "(App antwortet noch nicht - kurz warten und erneut versuchen)"
+# Der Dienst wurde gerade erst neu gestartet - bis zu 20 Sekunden Zeit geben.
+app_ok=0
+for _ in $(seq 1 20); do
+    if curl -s --max-time 5 -o /dev/null "http://localhost:$APP_PORT/"; then app_ok=1; break; fi
+    sleep 1
+done
+if [ "$app_ok" -eq 1 ]; then
+    echo "BeeTown antwortet auf Port $APP_PORT."
+else
+    echo "WARNUNG: BeeTown antwortet nicht auf Port $APP_PORT. Ursache ansehen mit:"
+    echo "         journalctl -u imkerei.service -n 30"
+fi
 
 SETUP_URL="http://$(hostname).local"
 [ "$LANDING_PORT" -ne 80 ] && SETUP_URL="$SETUP_URL:$LANDING_PORT"

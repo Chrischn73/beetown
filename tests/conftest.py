@@ -70,7 +70,8 @@ def _starte(datadir, monkeypatch):
     os.makedirs(server.PHOTO_DIR, exist_ok=True)
     server.init_db()
     httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    # kurzes Abfrage-Intervall: sonst wartet jedes shutdown() bis zu 0,5 s
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     return Client(server, httpd, str(datadir))
 
 

@@ -3,7 +3,7 @@
 BeeTown – kleiner Server (nur Python-Standardbibliothek).
 """
 
-import os, re, json, sqlite3, secrets, mimetypes, hashlib, hmac, html, time, http.cookies
+import os, re, json, sqlite3, secrets, mimetypes, hashlib, hmac, html, time, http.cookies, gzip
 import shutil, sys, tempfile, threading, traceback, zipfile
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -526,6 +526,7 @@ PUT_OHNE_STANDARD = {"createdAt"}
 PUT_TEILWEISE = {"colonies"}
 # Tabellen ohne PUT-Endpunkt
 PUT_GESPERRT = {"sirup_calc"}
+NICHT_GEFUNDEN = "Nicht gespeichert: Der Datensatz existiert nicht mehr (inzwischen gelöscht?)"
 # Bei diesen Tabellen setzt der Server createdAt bei der Neuanlage selbst
 POST_CREATED_JETZT = {"scales", "trachten", "honey_harvests", "honey_stir_batches",
                       "honey_stir_entries", "honey_products", "honey_sales", "honey_costs"}
@@ -577,14 +578,34 @@ def _spalten_sql(sp):
     return f"{sp.name} {sp.typ}" + (f" DEFAULT {sp.sql_default}" if sp.sql_default is not None else "")
 
 
+def produkt_standards(name, fehlt):
+    """Farbe/Art/Sortierung fuer ein Standard-Produkt, soweit in `fehlt` genannt.
+    Nur fuer Bestaende aus der Zeit vor der jeweiligen Spalte (Migration, altes
+    Backup) - bis v2.9.62 lief das bei JEDEM Start und machte eigene
+    Aenderungen (Farbe geleert, Art, Reihenfolge) wieder rueckgaengig."""
+    werte = {}
+    if "color" in fehlt:
+        farbe = next((f for praefix, f in HONEY_PRODUCT_COLOR_BY_PREFIX
+                      if (name or "").lower().startswith(praefix.lower())), None)
+        if farbe: werte["color"] = farbe
+    if "sortOrder" in fehlt and name in HONEY_PRODUCT_SORTORDER_BY_NAME:
+        werte["sortOrder"] = HONEY_PRODUCT_SORTORDER_BY_NAME[name]
+    if "kind" in fehlt and name in HONEY_PRODUCT_HONIG_NAMES:
+        werte["kind"] = "honig"
+    return werte
+
+
 def init_db():
     con = db()
+    vorhanden = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    neue_produktspalten = set()
     for tabelle, spalten in SCHEMA.items():
         con.execute(f"CREATE TABLE IF NOT EXISTS {tabelle}({', '.join(_spalten_sql(sp) for sp in spalten)})")
         # Migration: jede in SCHEMA definierte, aber fehlende Spalte ergaenzen
         for sp in spalten:
             if sp.name != "id" and not column_exists(con, tabelle, sp.name):
                 con.execute(f"ALTER TABLE {tabelle} ADD COLUMN {_spalten_sql(sp)}")
+                if tabelle == "honey_products": neue_produktspalten.add(sp.name)
     con.executescript("""
         CREATE TABLE IF NOT EXISTS settings(
             key TEXT PRIMARY KEY, value TEXT);
@@ -596,24 +617,18 @@ def init_db():
     # damit die "Geaendert"-Spalte nicht leer bleibt.
     con.execute("UPDATE honey_sales SET updatedAt=createdAt WHERE updatedAt IS NULL")
     con.execute("UPDATE honey_costs SET updatedAt=createdAt WHERE updatedAt IS NULL")
-    if con.execute("SELECT COUNT(*) FROM honey_products").fetchone()[0] == 0:
+    # Standard-Sorten und -Trachten nur bei der Ersteinrichtung: Wer sie alle
+    # geloescht hat, bekommt sie nicht beim naechsten Start wieder.
+    if "honey_products" not in vorhanden:
         for i, (name, price, grams, color) in enumerate(DEFAULT_HONEY_PRODUCTS):
             con.execute("INSERT INTO honey_products(id,name,price,sizeGrams,active,sortOrder,color,kind,createdAt) VALUES(?,?,?,?,1,?,?,'honig',?)",
                 (new_id(), name, price, grams, i, color, now_iso()))
-    if con.execute("SELECT COUNT(*) FROM trachten").fetchone()[0] == 0:
+    elif neue_produktspalten:
+        for p in con.execute("SELECT id,name FROM honey_products").fetchall():
+            zeile_aendern(con, "honey_products", p["id"], produkt_standards(p["name"], neue_produktspalten))
+    if "trachten" not in vorhanden:
         for name in ("Frühtracht","Sommertracht","Rapshonig"):
             con.execute("INSERT INTO trachten(id,name,createdAt) VALUES(?,?,?)", (new_id(), name, now_iso()))
-    # Farben auch fuer bereits vorhandene Standard-Produkte nachtragen (z.B. nach Upgrade
-    # von einer Version ohne Farb-Spalte), aber keine vom Nutzer bewusst geloeschte Farbe ueberschreiben.
-    for prefix, color in HONEY_PRODUCT_COLOR_BY_PREFIX:
-        con.execute("UPDATE honey_products SET color=? WHERE (color IS NULL OR color='') AND name LIKE ?",
-            (color, prefix+'%'))
-    for name, order in HONEY_PRODUCT_SORTORDER_BY_NAME.items():
-        con.execute("UPDATE honey_products SET sortOrder=? WHERE name=?", (order, name))
-    # Standard-Sorten immer als "honig" markieren (auch bei Upgrade von einer Version ohne
-    # kind-Spalte) - alle anderen (eigene) Produkte bleiben beim Default "sonstige".
-    for name in HONEY_PRODUCT_HONIG_NAMES:
-        con.execute("UPDATE honey_products SET kind='honig' WHERE name=?", (name,))
     if column_exists(con,"entries","photoIds"):
         for r in con.execute("SELECT id, photoIds FROM entries WHERE photos IS NULL").fetchall():
             try: ids = json.loads(r["photoIds"] or "[]")
@@ -755,7 +770,27 @@ def _fotos_aufraeumen_schleife():
         time.sleep(FOTO_AUFRAEUMEN_INTERVALL_S)
 
 
+def block_erinnerungen_bereinigen(con, cid):
+    """Nimmt ein geloeschtes/archiviertes Volk aus den automatischen
+    Blockbehandlungs-Erinnerungen (eine Zeile je Volk, Zuordnung ueber autoRefs).
+    Ist danach kein Volk mehr uebrig, faellt die ganze Erinnerung weg."""
+    for r in con.execute("SELECT id,text,autoRefs FROM reminders WHERE autoRefs LIKE ?",(f"%{cid}%",)).fetchall():
+        try: refs=json.loads(r["autoRefs"] or "[]")
+        except ValueError: continue
+        zeilen=(r["text"] or "").split("\n"); bleiben=[]
+        for ref in refs:
+            if not isinstance(ref,dict) or ref.get("colonyId")!=cid: bleiben.append(ref); continue
+            zeile=f"• {ref.get('name')}: Stufe {ref.get('stage')}"
+            if zeile in zeilen: zeilen.remove(zeile)
+        if len(bleiben)==len(refs): continue
+        if any(z.startswith("•") for z in zeilen):
+            con.execute("UPDATE reminders SET text=?,autoRefs=? WHERE id=?",("\n".join(zeilen),json.dumps(bleiben),r["id"]))
+        else:
+            con.execute("DELETE FROM reminders WHERE id=?",(r["id"],))
+
+
 def delete_colony_cascade(con, cid):
+    block_erinnerungen_bereinigen(con, cid)
     ids=[]
     for e in con.execute("SELECT photos,photoIds FROM entries WHERE colonyId=?",(cid,)).fetchall():
         ids+=photo_ids(entry_photos(e))
@@ -765,13 +800,39 @@ def delete_colony_cascade(con, cid):
 
 
 
+# Ueber Mobilfunk/VPN zaehlt die Uebertragung: app.js schrumpft auf rund ein Viertel.
+GZIP_AB_BYTES = 1400
+GZIP_ENDUNGEN = (".js", ".css", ".html", ".json", ".svg")
+_statisch_cache = {}   # Pfad -> (Aenderungszeit, Groesse, Daten, gepackt oder None)
+
+
+def statische_datei(full):
+    """(Daten, gepackte Daten oder None, ETag) - gepackt wird je Dateistand nur einmal."""
+    st = os.stat(full)
+    treffer = _statisch_cache.get(full)
+    if not treffer or treffer[:2] != (st.st_mtime_ns, st.st_size):
+        with open(full, "rb") as f: daten = f.read()
+        gepackt = gzip.compress(daten, 6) if full.endswith(GZIP_ENDUNGEN) and len(daten) > GZIP_AB_BYTES else None
+        treffer = _statisch_cache[full] = (st.st_mtime_ns, st.st_size, daten, gepackt)
+    return treffer[2], treffer[3], f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "BeeTown"
+    # Sekunden ohne Datenfluss, nach denen eine haengende Verbindung (Handy im
+    # Funkloch) geschlossen wird - vorher blieb ihr Thread fuer immer stehen.
+    timeout = 300
+
+    def _mit_gzip(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
 
     def _json(self, obj, code=200):
         body = json.dumps(obj).encode()
+        gepackt = len(body) > GZIP_AB_BYTES and self._mit_gzip()
+        if gepackt: body = gzip.compress(body, 5)
         self.send_response(code)
         self.send_header("Content-Type","application/json; charset=utf-8")
+        if gepackt: self.send_header("Content-Encoding","gzip")
         self.send_header("Content-Length",str(len(body)))
         self.end_headers(); self.wfile.write(body)
 
@@ -981,7 +1042,21 @@ class Handler(BaseHTTPRequestHandler):
         if os.path.commonpath([full,basis])!=basis or not os.path.isfile(full):
             return self._err(404,"Not found")
         ct=mimetypes.guess_type(full)[0] or "application/octet-stream"
-        with open(full,"rb") as f: self._bytes(f.read(),ct)
+        daten,gepackt,etag=statische_datei(full)
+        # no-cache = zwischenspeichern erlaubt, aber jedes Mal nachfragen (304 ohne Inhalt)
+        if self.headers.get("If-None-Match")==etag:
+            self.send_response(304)
+            self.send_header("ETag",etag); self.send_header("Cache-Control","no-cache")
+            return self.end_headers()
+        gepackt=gepackt if self._mit_gzip() else None
+        self.send_response(200)
+        self.send_header("Content-Type",ct)
+        self.send_header("ETag",etag)
+        self.send_header("Cache-Control","no-cache")
+        self.send_header("Vary","Accept-Encoding")
+        if gepackt: self.send_header("Content-Encoding","gzip")
+        self.send_header("Content-Length",str(len(gepackt or daten)))
+        self.end_headers(); self.wfile.write(gepackt or daten)
 
     def api_get(self, path):
         if path=="/api/systemupdate":
@@ -1050,6 +1125,11 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/apiaries":
                 return self._json(rows(con,"SELECT * FROM apiaries ORDER BY name"))
             if path=="/api/colonies":
+                if (q.get("alle") or [""])[0]=="1":
+                    # alle aktiven Voelker aller Standorte in einem Abruf
+                    return self._json(rows(con,"""
+                        SELECT c.*,a.name AS apiaryName FROM colonies c JOIN apiaries a ON a.id=c.apiaryId
+                        WHERE c.archived=0 ORDER BY a.name,c.sortOrder,c.name"""))
                 aid=(q.get("apiaryId") or [""])[0]
                 return self._json(rows(con,
                     "SELECT * FROM colonies WHERE apiaryId=? AND archived=0 ORDER BY sortOrder,name",(aid,)))
@@ -1062,6 +1142,18 @@ class Handler(BaseHTTPRequestHandler):
                 cid=(q.get("colonyId") or [""])[0]
                 return self._json([parse_entry(r) for r in
                     con.execute("SELECT * FROM entries WHERE colonyId=? ORDER BY date DESC, createdAt DESC",(cid,)).fetchall()])
+            if path=="/api/entries/uebersicht":
+                # je Volk: Anzahl Eintraege, Datum und Beobachtungen des neuesten
+                erg={}
+                for e in con.execute("""
+                        SELECT colonyId,date,obs,anzahl FROM (
+                          SELECT colonyId,date,obs,COUNT(*) OVER (PARTITION BY colonyId) AS anzahl,
+                                 ROW_NUMBER() OVER (PARTITION BY colonyId ORDER BY date DESC,createdAt DESC) AS nr
+                          FROM entries) WHERE nr=1"""):
+                    try: obs=json.loads(e["obs"] or "[]")
+                    except ValueError: obs=[]
+                    erg[e["colonyId"] or ""]={"anzahl":e["anzahl"],"datum":e["date"],"obs":obs}
+                return self._json(erg)
             if path=="/api/entries/varroa":
                 rs=con.execute("""
                     SELECT e.*, c.name AS colonyName, c.apiaryId AS apiaryId, a.name AS apiaryName
@@ -1144,9 +1236,11 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/api/settings":
             body2=self._rjson()
             con2=db()
-            for k,v in body2.items():
-                con2.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",(k,str(v)))
-            con2.commit(); con2.close()
+            try:
+                for k,v in body2.items():
+                    con2.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",(k,str(v)))
+                con2.commit()
+            finally: con2.close()
             return self._json({"ok":True})
         m=re.match(r"^/api/([a-z_]+)$",path)
         if m and m.group(1) in SCHEMA:
@@ -1178,12 +1272,14 @@ class Handler(BaseHTTPRequestHandler):
                     if name and not name.startswith("Archiv-"):
                         name="Archiv-"+name
                     con.execute("UPDATE colonies SET archived=1,archivedAt=?,name=? WHERE id=?",(now_iso(),name,cid))
+                    block_erinnerungen_bereinigen(con,cid)
                 else:
                     target=(self._rjson() or {}).get("apiaryId")
-                    if target:
-                        con.execute("UPDATE colonies SET archived=0,archivedAt=NULL,apiaryId=? WHERE id=?",(target,cid))
-                    else:
-                        con.execute("UPDATE colonies SET archived=0,archivedAt=NULL WHERE id=?",(cid,))
+                    row=con.execute("SELECT name FROM colonies WHERE id=?",(cid,)).fetchone()
+                    if not row: return self._err(404,NICHT_GEFUNDEN)
+                    name=(row["name"] or "").removeprefix("Archiv-") or row["name"]
+                    con.execute("UPDATE colonies SET archived=0,archivedAt=NULL,name=? WHERE id=?",(name,cid))
+                    if target: con.execute("UPDATE colonies SET apiaryId=? WHERE id=?",(target,cid))
                 con.commit(); return self._json({"ok":True})
 
             # move colony to different apiary
@@ -1260,11 +1356,20 @@ class Handler(BaseHTTPRequestHandler):
         finally: con.close()
 
     def _post_zeile(self, tabelle, body):
-        """Neuanlage fuer jede Tabelle aus SCHEMA, Sonderfaelle je Tabelle hier."""
+        """Neuanlage fuer jede Tabelle aus SCHEMA, Sonderfaelle je Tabelle hier.
+        Die App schickt in `neueId` eine selbst erzeugte ID mit: Ging nur die
+        Antwort verloren (Funkloch) und wird erneut gespeichert, gibt es den
+        Datensatz schon - dann wird er geaendert statt ein zweites Mal angelegt."""
         con=db()
         try:
+            rid=body.get("neueId")
+            if rid is not None and not (isinstance(rid,str) and ID_RE.match(rid)):
+                return self._err(400,"Bad id")
+            if rid and con.execute(f"SELECT 1 FROM {tabelle} WHERE id=?",(rid,)).fetchone():
+                if tabelle not in PUT_GESPERRT: self._aendern(con,tabelle,rid,body)
+                return self._json({"id":rid})
             werte=werte_aus_body(tabelle, body, "post")
-            rid=new_id(); werte["id"]=rid
+            rid=rid or new_id(); werte["id"]=rid
             jetzt=now_iso()
             if tabelle in POST_CREATED_JETZT: werte["createdAt"]=jetzt
             if tabelle=="colonies":
@@ -1284,6 +1389,7 @@ class Handler(BaseHTTPRequestHandler):
                 werte["updatedAt"]=jetzt
             elif tabelle=="sirup_calc":
                 werte["createdAt"]=body.get("createdAt","") or jetzt
+            if not werte.get("createdAt"): werte["createdAt"]=jetzt
             zeile_einfuegen(con, tabelle, werte)
             if tabelle=="sirup_calc":
                 con.execute("DELETE FROM sirup_calc WHERE id NOT IN (SELECT id FROM sirup_calc ORDER BY createdAt DESC LIMIT 20)")
@@ -1299,28 +1405,34 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(404,"Not found")
             tabelle,rid=m.group(1),m.group(2)
             if not ID_RE.match(rid): return self._err(400,"Bad id")
-            # colonies: nur mitgeschickte Felder (PUT_TEILWEISE). Die App schickt seit
-            # v2.9.58 nur geaenderte Felder (putColony in app.js) - so ueberschreibt ein
-            # laenger offener Tab / zweites Geraet keine Felder, die es gar nicht
-            # geaendert hat. Dasselbe Feld auf zwei Geraeten: der Letzte gewinnt.
-            werte=werte_aus_body(tabelle, body, "put")
-            alte_fotos=[]
-            if tabelle=="entries":
-                old=con.execute("SELECT photos,photoIds FROM entries WHERE id=?",(rid,)).fetchone()
-                alte_fotos=photo_ids(entry_photos(old)) if old else []
-            elif tabelle=="honey_stir_entries":
-                old=con.execute("SELECT photos FROM honey_stir_entries WHERE id=?",(rid,)).fetchone()
-                alte_fotos=photo_ids(json.loads(old["photos"] or "[]")) if old else []
-            elif tabelle=="trachten":
-                werte["name"]=body.get("name","").strip()
-            elif tabelle in ("honey_sales","honey_costs"):
-                werte["updatedAt"]=now_iso()
-            zeile_aendern(con, tabelle, rid, werte)
-            if alte_fotos:
-                neue=photo_ids(body.get("photos",[]))
-                delete_photos(con,[p for p in alte_fotos if p not in neue])
-            con.commit(); self._json({"ok":True})
+            if not self._aendern(con,tabelle,rid,body): return self._err(404,NICHT_GEFUNDEN)
+            self._json({"ok":True})
         finally: con.close()
+
+    def _aendern(self, con, tabelle, rid, body):
+        """Aendert eine Zeile (mit commit). False, wenn es sie nicht (mehr) gibt."""
+        if not con.execute(f"SELECT 1 FROM {tabelle} WHERE id=?",(rid,)).fetchone(): return False
+        # colonies: nur mitgeschickte Felder (PUT_TEILWEISE). Die App schickt seit
+        # v2.9.58 nur geaenderte Felder (putColony in app.js) - so ueberschreibt ein
+        # laenger offener Tab / zweites Geraet keine Felder, die es gar nicht
+        # geaendert hat. Dasselbe Feld auf zwei Geraeten: der Letzte gewinnt.
+        werte=werte_aus_body(tabelle, body, "put")
+        alte_fotos=[]
+        if tabelle=="entries":
+            old=con.execute("SELECT photos,photoIds FROM entries WHERE id=?",(rid,)).fetchone()
+            alte_fotos=photo_ids(entry_photos(old)) if old else []
+        elif tabelle=="honey_stir_entries":
+            old=con.execute("SELECT photos FROM honey_stir_entries WHERE id=?",(rid,)).fetchone()
+            alte_fotos=photo_ids(json.loads(old["photos"] or "[]")) if old else []
+        elif tabelle=="trachten":
+            werte["name"]=body.get("name","").strip()
+        elif tabelle in ("honey_sales","honey_costs"):
+            werte["updatedAt"]=now_iso()
+        zeile_aendern(con, tabelle, rid, werte)
+        if alte_fotos:
+            neue=photo_ids(body.get("photos",[]))
+            delete_photos(con,[p for p in alte_fotos if p not in neue])
+        con.commit(); return True
 
     def api_delete(self, path):
         if path=="/api/logo":
@@ -1377,8 +1489,11 @@ class Handler(BaseHTTPRequestHandler):
         """Export als JSON (nur Daten) oder mit format=zip als ZIP: backup.json +
         photos/<id>.jpg. Das ZIP wird in eine Temp-Datei unter DATA_DIR gebaut
         (nicht /tmp - das ist oft eine RAM-Disk) und in Bloecken ausgeliefert."""
-        con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('_lastBackupAt',?)",(now_iso(),))
-        con.commit()
+        def vermerken():
+            # erst wenn die Datei fertig ist - scheitert der Bau (Platte voll),
+            # gilt sonst ein nie entstandenes Backup als "aktuell"
+            con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('_lastBackupAt',?)",(now_iso(),))
+            con.commit()
         out=self._backup_daten(con)
         if fmt=="zip":
             datum=datetime.now().strftime("%Y-%m-%d")
@@ -1391,6 +1506,7 @@ class Handler(BaseHTTPRequestHandler):
                                 # JPEGs sind schon komprimiert - nur ablegen spart CPU auf dem Pi
                                 zf.write(os.path.join(PHOTO_DIR,name),"photos/"+name,compress_type=zipfile.ZIP_STORED)
                 tmp.seek(0,2); groesse=tmp.tell(); tmp.seek(0)
+                vermerken()
                 self.send_response(200)
                 self.send_header("Content-Type","application/zip")
                 self.send_header("Content-Disposition",f'attachment; filename="beetown-backup-{datum}.zip"')
@@ -1399,6 +1515,7 @@ class Handler(BaseHTTPRequestHandler):
                 shutil.copyfileobj(tmp,self.wfile,1<<20)
             return
         body=json.dumps(out).encode()
+        vermerken()
         self.send_response(200)
         self.send_header("Content-Type","application/json; charset=utf-8")
         self.send_header("Content-Disposition",'attachment; filename="beetown-backup.json"')
@@ -1473,6 +1590,10 @@ class Handler(BaseHTTPRequestHandler):
                     werte["photos"]=json.dumps([{"id":p,"caption":""} for p in zeile.get("photoIds",[])])
                 elif tabelle in ("honey_sales","honey_costs"):
                     werte["updatedAt"]=zeile.get("updatedAt") or zeile.get("createdAt","")
+                elif tabelle=="honey_products":
+                    # sehr alte Backups: Spalten gab es noch nicht
+                    werte.update(produkt_standards(zeile.get("name"),
+                                                   {"color","sortOrder","kind"}-set(zeile)))
                 zeile_einfuegen(con, tabelle, werte)
         for s in body.get("settings",[]):
             if s.get("key")=="zugangDeaktiviert": continue
