@@ -5,6 +5,9 @@
    Milben sind im Foto fast schwarz (Grauwert 20-50) auf heller Windel
    (150-210), brauner Dreck/Pollen ist nur halb so dunkel und deutlich
    braeunlicher. Ein "rotbraun"-Filter erkennt deshalb genau das Falsche.
+   In der Sonne und auf gelber Windel glaenzen Milben aber rotbraun (v2.9.64):
+   sehr dunkle Pixel zaehlen deshalb auch dann, der Fleck muss dafuer klar wie
+   eine einzelne Milbe geformt sein.
    Gezaehlt werden zusammenhaengende dunkle Flecken; Klumpen werden ueber die
    typische Milbenflaeche (pro Bildstreifen wegen Perspektive) aufgeteilt.
    Zusaetzlich zur Python-Vorlage: Formpruefung (kompaktes Oval, gleichmaessig
@@ -17,6 +20,7 @@
   const DARK_RATIO = 0.45; // Pixel-Grauwert <= 45 % des lokalen Hintergrunds
   const BG_MIN = 110;      // Hintergrund muss hell sein (Windel, nicht Holz/Rahmen)
   const BROWN_MAX = 24;    // R - (G+B)/2 darueber = brauner Dreck
+  const BLACK_RATIO = 0.30; // so dunkel ist kein brauner Dreck, sondern eine rotbraun glaenzende Milbe
   const BANDS = 4;         // horizontale Streifen fuer die typische Milbenflaeche
 
   /* Grauwert wie PIL convert('L') (ITU-R 601, gerundet) */
@@ -191,7 +195,7 @@
     for(let i = 0, j = 0; i < N; i++, j += 4){
       const b = bg[i];
       if(b >= BG_MIN && gray[i] <= DARK_RATIO*b &&
-         rgba[j] - (rgba[j+1] + rgba[j+2])/2 <= BROWN_MAX) mask[i] = 1;
+         (gray[i] <= BLACK_RATIO*b || rgba[j] - (rgba[j+1] + rgba[j+2])/2 <= BROWN_MAX)) mask[i] = 1;
     }
 
     // Zusammenhaengende Flecken (8er-Nachbarschaft), Merkmale sammeln
@@ -241,7 +245,8 @@
     }
 
     /* Filter und Schwellen (v2.9.56) geeicht an 18 handgezaehlten Feldern vom
-       21.10.2026 (Werkzeuge: Varroa-Counter/werkzeuge/). Reihenfolge wichtig. */
+       21.10.2026, seit v2.9.64 zusaetzlich an ~900 einzeln beurteilten Flecken
+       (Werkzeuge: Varroa-Counter/werkzeuge/). Reihenfolge wichtig. */
     const reject = (b, why) => { b.reject = why; };
     const median = a => { a.sort((p, q) => p - q); return a[a.length >> 1]; };
     const k3 = 3*k*k; // frueher feste Mindestflaeche; aus groesserem Abstand sind Milben kleiner
@@ -303,14 +308,14 @@
       b.ctx = c ? s/c : 0; b.ctxg = cg ? sg/cg : 0;
       // halod: halbdunkler grauer Hof direkt am Fleck (Milbe: scharfe Kante)
       const bx0 = Math.round(b.cx - b.bw/2), by0 = Math.round(b.cy - b.bh/2);
-      let hd = 0, hc = 0;
+      let hd = 0, hc = 0, ha = 0;
       for(let y = Math.max(0, by0 - hr); y <= Math.min(h-1, by0 + b.bh + hr); y++){
         for(let x = Math.max(0, bx0 - hr); x <= Math.min(w-1, bx0 + b.bw + hr); x++){
           const p = y*w + x; if(mask[p] === 2) continue;
-          hc++; if(gray[p] < 0.75*bg[p] && rgba[p*4] - rgba[p*4+2] <= 30) hd++;
+          hc++; if(gray[p] < 0.75*bg[p]){ ha++; if(rgba[p*4] - rgba[p*4+2] <= 30) hd++; }
         }
       }
-      b.halod = hc ? hd/hc : 0;
+      b.halod = hc ? hd/hc : 0; b.hof = hc ? ha/hc : 0; // hof: Farbe egal
     });
     // nm: milbenaehnliche Nachbarn im Umkreis (dichtes Milbenfeld)
     { const like = onBoard.filter(b => b.n >= k3 && b.rmin <= 0.2 && b.fill >= 0.9 && b.elong <= 2.0);
@@ -326,22 +331,24 @@
     }
     // Kante: nur verwerfen, was nicht wie eine Milbe aussieht (Milben liegen oft direkt an der Leiste)
     onBoard.forEach(b => { if(b.atEdge && !(b.elong <= 2.6 && b.fill >= 0.8 && b.halod <= 0.3)) reject(b, 'kante'); });
+    // Typische Milbenflaeche pro Streifen (Perspektive: vorne groesser), nur aus
+    // milbenfoermigen Flecken - sonst verfaelschen Kruemel und Samen den Wert
+    let typN = k3; const meds = [];
+    const bandTyp = b => meds[Math.min(BANDS-1, Math.floor(b.cy*BANDS/h))];
     // Mindestgroesse relativ zur typischen Milbe, aber nie groesser als frueher (3 k^2)
     { const cand = blobs.filter(b => !b.reject);
-      const good = cand.filter(b => b.n >= k3 && b.fill >= 0.8 && b.elong <= 2 && b.dark <= 0.36).map(b => b.n);
-      const pm = good.length >= 15 ? median(good) : (median(cand.filter(b => b.n >= k3).map(b => b.n)) || k3);
-      const minN = Math.min(k3, 0.5*pm);
-      cand.forEach(b => { if(b.n < minN) reject(b, 'klein'); });
+      const good = cand.filter(b => b.n >= k3 && b.fill >= 0.8 && b.elong <= 2 && b.dark <= 0.36);
+      const pm = good.length >= 15 ? median(good.map(b => b.n)) : (median(cand.filter(b => b.n >= k3).map(b => b.n)) || k3);
+      typN = pm;
+      for(let i = 0; i < BANDS; i++){
+        const a = good.filter(b => i*h/BANDS <= b.cy && b.cy < (i+1)*h/BANDS && b.n <= 3*pm).map(b => b.n);
+        meds.push(a.length >= 15 ? Math.min(1.6*pm, Math.max(0.6*pm, median(a))) : pm);
+      }
+      cand.forEach(b => { if(b.n < Math.min(k3, 0.5*bandTyp(b))) reject(b, 'klein'); });
     }
 
-    // Typische Milbenflaeche pro Streifen (Perspektive: vorne groesser)
     const live = blobs.filter(b => !b.reject);
-    const med = live.length ? median(live.map(b => b.n)) : 1;
-    const meds = [];
-    for(let i = 0; i < BANDS; i++){
-      const a = live.filter(b => i*h/BANDS <= b.cy && b.cy < (i+1)*h/BANDS).map(b => b.n);
-      meds.push(a.length >= 15 ? median(a) : med);
-    }
+    const med = typN;
     // Umfeld einer typischen Einzelmilbe in diesem Foto (verschmutzte Windel
     // hat ueberall Kruemel - Biene erkennt man nur relativ dazu)
     const ctxMed = median(live.filter(b => b.n < 1.5*med).map(b => b.ctx)) || 0;
@@ -354,9 +361,10 @@
     const marks = [];
     for(const b of blobs){
       if(b.reject) continue;
-      const m = meds[Math.min(BANDS-1, Math.floor(b.cy*BANDS/h))];
-      if(b.n > 12*m){ reject(b, 'gross'); continue; }  // Holzrand, Biene o. ae.
-      const n = Math.max(1, Math.round(b.n / (1.25*m))); // Einzelmilben streuen in der Groesse
+      const m = bandTyp(b), rel = b.n/m;
+      if(rel > 7 || (rel > 6 && b.fill > 0.8)){ reject(b, 'gross'); continue; }  // Holzrand, Biene, Samenschale o. ae.
+      // Aneinander liegende Milben ueberdecken sich kaum: 3 Milben = etwa 3,1 typische Flaechen
+      const n = rel < 1.8 ? 1 : Math.max(2, Math.round(rel/1.1)); // Einzelmilben streuen in der Groesse
       /* Formpruefung (geeicht an Galerien der Testfotos 20.10.2026): Einzelmilbe
          ist ein kompaktes Oval (Laenge/Breite bis ~2,3 auch von der Seite),
          Dreck/Zweige/Kanten sind lang oder zerfranst. Mehrere aneinander
@@ -366,15 +374,20 @@
       }
       // Loch in der Kunststoffwindel: kreisrund, gross, randscharf - ein
       // Milbenhaufen ist nie so gleichmaessig rund.
-      if(n >= 3 && b.elong <= 1.35 && b.fill >= 0.93){ reject(b, 'loch'); continue; }
+      if(n >= 3 && ((b.elong <= 1.35 && b.fill >= 0.93) || b.fill >= 0.97 || (rel > 3.7 && b.fill >= 0.94) || (n >= 4 && b.nm === 0))){ reject(b, 'loch'); continue; }
       // Tote Biene: dunkle Koerperteile mit viel Halbdunklem (Streifen, Fluegel) ringsum
       if(n >= 3 && b.ctx > ctxBee){ reject(b, 'biene'); continue; }
       /* Dreck (v2.9.56): Dreck ist heller als die typische Milbe des Fotos, hat
          keinen schwarzen Kern und liegt zwischen grauen Kruemeln. */
       const dirty = (() => {
-        if(n >= 2 && b.ctxg > 0.04 && b.nm < 4) return true;        // Klumpen zwischen Kruemeln
+        // rotbraune Flecken nur, wenn sie klar wie eine einzelne Milbe aussehen
+        if(b.brown > BROWN_MAX) return !(n === 1 && rel >= 0.6 && b.fill >= 0.84 && b.elong <= 2 && b.hof <= 0.30 && b.dark <= 0.34);
+        if(b.nm < 4 && (b.hof > 0.47 || (n >= 2 && (b.hof > 0.3 || (b.fill < 0.72 && b.ctxg > 0.04))))) return true;
+        if(n >= 2 && b.ctxg > 0.065 && b.nm < 4) return true;        // Klumpen zwischen Kruemeln
         if(b.nm >= 4) return false;                                  // dichtes Milbenfeld
         if(b.rmin <= 0.18 && b.fill >= 0.94 && b.elong <= 2.3) return false; // eindeutige Milbe
+        // kompaktes Oval in normaler Groesse auf sauberem Grund = Milbe (v2.9.64)
+        if(n <= 2 && rel >= 0.55 && b.fill >= 0.92 && b.elong <= (n === 1 ? 2.1 : 2.6) && b.ctxg <= 0.07 && b.halod <= 0.24) return false;
         const d = b.dark - dref;
         return (b.ctxg > 0.12 && d > 0) || (b.halod > 0.16 && d > -0.02) || (b.ctxg > 0.03 && d > 0.02);
       })();
