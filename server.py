@@ -376,6 +376,7 @@ HONEY_PRODUCT_COLOR_BY_PREFIX = [
 HONEY_PRODUCT_HONIG_NAMES = set(name for name, *_rest in DEFAULT_HONEY_PRODUCTS)
 
 def now_iso(): return datetime.now(timezone.utc).isoformat()
+def heute(): return datetime.now().strftime("%Y-%m-%d")   # Ortszeit, wie todayInput() in app.js
 def new_id():  return secrets.token_hex(8)
 
 def last_backup_at(con):
@@ -519,6 +520,7 @@ SCHEMA = {
     "honey_lots": [
         Sp("id"), Sp("lot"), Sp("honeyType"), Sp("date"), Sp("amountKg", "REAL", "0", "float", 0),
         _int("buckets", 1), Sp("notes"), Sp("status", sql_default="'active'", std="active"), Sp("createdAt"),
+        Sp("fillDay"),  # Tag (JJJJ-MM-TT), an dem der Abfueller den Eimer anbietet (seit v2.9.68)
     ],
     "honey_fillings": [
         Sp("id"), Sp("lot"), Sp("honeyType"), Sp("date"), _int("nr"), _int("targetG"), _int("weightG"),
@@ -669,6 +671,8 @@ def init_db():
             if sp.name != "id" and not column_exists(con, tabelle, sp.name):
                 con.execute(f"ALTER TABLE {tabelle} ADD COLUMN {_spalten_sql(sp)}")
                 if tabelle == "honey_products": neue_produktspalten.add(sp.name)
+                if (tabelle, sp.name) == ("honey_lots", "fillDay"):
+                    con.execute("UPDATE honey_lots SET fillDay=COALESCE(date(createdAt,'localtime'),'')")
     con.executescript("""
         CREATE TABLE IF NOT EXISTS settings(
             key TEXT PRIMARY KEY, value TEXT);
@@ -1126,9 +1130,10 @@ class Handler(BaseHTTPRequestHandler):
             _abfueller_zuletzt.update(zeit=now_iso(), version=(self.headers.get("X-Abfueller-Version") or "")[:20])
             if self.command=="GET" and path=="/api/abfueller/eimer":
                 # Eine Zeile je Los: Losnummer <Tab> Sorte. Einfach zu lesen fuer den ESP32.
+                # Nur heute angelegte oder fuer heute freigegebene Eimer ("Heute abfuellen").
                 zeilen=[f"{r['lot']}\t{r['honeyType'] or ''}\n" for r in con.execute(
-                    "SELECT lot,honeyType FROM honey_lots WHERE status='active' AND lot<>'' "
-                    "ORDER BY date DESC,createdAt DESC LIMIT ?",(ABFUELLER_MAX_LOSE,))]
+                    "SELECT lot,honeyType FROM honey_lots WHERE status='active' AND lot<>'' AND fillDay=? "
+                    "ORDER BY date DESC,createdAt DESC LIMIT ?",(heute(),ABFUELLER_MAX_LOSE))]
                 return self._bytes("".join(zeilen).encode(),"text/plain; charset=utf-8")
             if self.command=="POST" and path=="/api/abfueller/glas":
                 with _abfueller_lock: self._glas_speichern(con, self._rjson())
@@ -1160,7 +1165,7 @@ class Handler(BaseHTTPRequestHandler):
         if not con.execute("SELECT 1 FROM honey_lots WHERE lot=?",(lot,)).fetchone():
             # am Geraet von Hand eingetippt: Los anlegen, damit kein Glas unsichtbar bleibt
             zeile_einfuegen(con,"honey_lots",{"id":new_id(),"lot":lot,"honeyType":sorte,"date":zeit[:10],
-                "amountKg":0,"buckets":1,"notes":"","status":"active","createdAt":jetzt})
+                "amountKg":0,"buckets":1,"notes":"","status":"active","createdAt":jetzt,"fillDay":heute()})
         zeile_einfuegen(con,"honey_fillings",{"id":rid,"lot":lot,"honeyType":sorte,"date":zeit,"nr":nr,
             "targetG":_ganzzahl(g.get("soll")),"weightG":_ganzzahl(g.get("ist")),"glass":str(g.get("glas") or "")[:20],
             "durationS":_ganzzahl(g.get("dauer")),
@@ -1174,7 +1179,7 @@ class Handler(BaseHTTPRequestHandler):
         werte["lot"]=los_text(werte["lot"],LOS_MAX_BYTES,"Losnummer")
         if not werte["lot"]: return "Bitte eine Losnummer eintragen"
         if con.execute("SELECT 1 FROM honey_lots WHERE lot=? AND id<>?",(werte["lot"],rid or "")).fetchone():
-            return f"Die Losnummer „{werte['lot']}“ gibt es schon"
+            return f"Die Losnummer „{werte['lot']}“ gibt es schon. Beim vorhandenen Eimer „Heute abfüllen“ antippen, dann zeigt ihn der Abfüller."
         return None
 
     def serve_static(self, path):
@@ -1576,6 +1581,8 @@ class Handler(BaseHTTPRequestHandler):
                 werte["name"]=body.get("name","").strip()
             elif tabelle=="honey_stir_batches":
                 werte["status"]="active"; werte["conclusion"]=""
+            elif tabelle=="honey_lots":
+                werte["fillDay"]=heute()
             elif tabelle=="honey_products":
                 werte["sortOrder"]=int(con.execute(
                     "SELECT COALESCE(MAX(sortOrder),-1)+1 FROM honey_products").fetchone()[0])

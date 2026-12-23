@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.67';
+const APP_VERSION = 'v2.9.68';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -3965,6 +3965,19 @@ function losForm(existing, settings, onSaved, onDeleted) {
   });
 }
 
+/* Aufgeklappte Jahre merken, damit sie nach dem Öffnen eines Eimers offen bleiben */
+const abfuellJahreOffen = new Set();
+/* Oben: was der Abfüller heute anbietet, dazu Gläser ohne Losnummer. Rest nach Jahr des Aufklebers, neuestes zuerst */
+function abfuellGruppen(lose, heute) {
+  const oben = [], je = {};
+  lose.forEach(l => {
+    if (l.status !== 'done' && (l.fillDay === heute || !l.lot)) return oben.push(l);
+    const jahr = (l.date || l.createdAt || '').slice(0, 4) || 'ohne Jahr';
+    (je[jahr] = je[jahr] || []).push(l);
+  });
+  return {oben, jahre: Object.keys(je).sort().reverse().map(jahr => ({jahr, lose: je[jahr]}))};
+}
+
 async function renderAbfuellung() {
   const veraltet = ansichtBeginnt();
   setHeader('Abfüllung', true);
@@ -3972,27 +3985,33 @@ async function renderAbfuellung() {
     apiGet('./api/honey_lots'), apiGet('./api/settings'), apiGet('./api/abfueller_status')]);
   if (veraltet()) return;
   const neuZeichnen = () => { if (nav.view==='abfuellung') renderAbfuellung(); };
-  const karte = (l) => {
+  const karte = (l, frueher) => {
     const rest = l.amountKg ? l.amountKg * 1000 - l.filledG : null;
     return `
       <li class="card" data-open="${esc(l.id)}">
         <div class="card-main">
           <div class="card-title">${esc(losName(l))}</div>
           <div class="card-sub">${esc(l.honeyType||'ohne Sorte')}${l.buckets>1?` · ${l.buckets} Eimer`:''}${l.amountKg?` · ${esc(kgZahl(l.amountKg))} kg`:''}</div>
-          <div class="card-sub">${l.glasses ? `${glaeserText(l.glasses)} · ${kgText(l.filledG)} abgefüllt${rest!==null?` · Rest ${kgText(rest)}`:''}` : 'noch nicht abgefüllt'}</div>
+          <div class="card-sub">${l.glasses ? `${glaeserText(l.glasses)} · ${kgText(l.filledG)} abgefüllt${rest!==null?` · Rest ${kgText(rest)}`:''}` : 'noch nicht abgefüllt'}${l.status==='done'?' · leer':''}</div>
         </div>
+        ${frueher && l.lot ? `<button type="button" class="btn btn-ghost btn-sm" data-heute="${esc(l.id)}">Heute abfüllen</button>` : ''}
       </li>`;
   };
-  const offen = lose.filter(l => l.status !== 'done'), fertig = lose.filter(l => l.status === 'done');
+  const {oben, jahre} = abfuellGruppen(lose, todayInput());
   app.innerHTML = `
     <p class="muted" style="font-size:.8rem; margin:0 0 .8rem">Eimer anlegen, am Abfüller auswählen, abfüllen.
-    Der Abfüller meldet jedes Glas mit Gewicht und Losnummer hierher.</p>
+    Der Abfüller zeigt nur die Eimer von heute. Der Abfüller meldet jedes Glas mit Gewicht und Losnummer hierher.</p>
     <div style="padding:.2rem 0 1rem">
       <button class="btn btn-primary" id="btn-add-los">+ Eimer anlegen</button>
     </div>
     ${lose.length === 0 ? emptyState('Noch keine Eimer', 'Lege den ersten Eimer mit Sorte und Datum an.') : ''}
-    ${offen.length ? `<ul class="card-list">${offen.map(karte).join('')}</ul>` : ''}
-    ${fertig.length ? `<h2 class="section-h">Leer / abgeschlossen</h2><ul class="card-list">${fertig.map(karte).join('')}</ul>` : ''}
+    ${lose.length ? `<h2 class="section-h">Heute am Abfüller</h2>` : ''}
+    ${oben.length ? `<ul class="card-list">${oben.map(l => karte(l)).join('')}</ul>` : ''}
+    ${lose.length && !oben.length ? '<p class="muted">Heute noch kein Eimer. Neu anlegen oder unten bei einem früheren „Heute abfüllen“ antippen.</p>' : ''}
+    ${jahre.map(j => `<details class="rq-year" data-jahr="${esc(j.jahr)}" ${abfuellJahreOffen.has(j.jahr)?'open':''}>
+      <summary class="section-h rq-year-h">${esc(j.jahr)} <span class="muted">(${j.lose.length} Eimer)</span></summary>
+      <ul class="card-list">${j.lose.map(l => karte(l, true)).join('')}</ul>
+    </details>`).join('')}
     <details class="settings-section" style="margin-top:1.4rem">
       <summary class="section-h">Sorten und Kürzel</summary>
       <div class="settings-section-body">
@@ -4015,6 +4034,16 @@ async function renderAbfuellung() {
 
   document.getElementById('btn-add-los').onclick = () => losForm(null, settings, neuZeichnen);
   app.querySelectorAll('[data-open]').forEach(el => { el.onclick = () => go('abfuelllos', {losId: el.dataset.open}); });
+  app.querySelectorAll('[data-jahr]').forEach(el => { el.ontoggle = () => abfuellJahreOffen[el.open ? 'add' : 'delete'](el.dataset.jahr); });
+  app.querySelectorAll('[data-heute]').forEach(el => { el.onclick = async (ev) => {
+    ev.stopPropagation();                      /* sonst öffnet der Klick den Eimer */
+    el.disabled = true;
+    try {
+      await api('PUT', './api/honey_lots/' + el.dataset.heute, {fillDay: todayInput(), status: 'active'});
+      showToast('Der Abfüller zeigt den Eimer heute an', 2500);
+      neuZeichnen();
+    } catch(err) { el.disabled = false; alert('Fehler: ' + err.message); }
+  }; });
   document.getElementById('btn-add-sorte').onclick = () => sorteForm(null, neuZeichnen);
   app.querySelectorAll('[data-sorte]').forEach(el => { el.onclick = () => sorteForm(honigSorten(settings)[+el.dataset.sorte], neuZeichnen); });
   document.getElementById('btn-abf-adresse').onclick = async (ev) => {
