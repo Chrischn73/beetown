@@ -341,6 +341,8 @@ ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 BACKUP_FOTO_RE = re.compile(r"^photos/[A-Za-z0-9_-]{1,40}\.jpg$")
 RESTORE_MAX_BYTES = 4 * 1024**3
 UPLOAD_MAX_BYTES = 25 * 1024**2   # einzelnes Foto bzw. Logo
+ABLEHNEN_LESEN_MAX = 200 * 1024**2  # so viel eines abgelehnten Uploads wird hoechstens verworfen
+FORM_MAX_BYTES = 16 * 1024        # Login-/Passwort-Formulare (ohne Anmeldung erreichbar)
 # Einmalige Startbelegung fuer honey_products (Name, Preis in Euro, Gewicht in Gramm, Button-Farbe) -
 # entspricht den in der bisher genutzten Excel-Liste tatsaechlich verwendeten Sorten/Groessen.
 DEFAULT_HONEY_PRODUCTS = [
@@ -869,12 +871,26 @@ class Handler(BaseHTTPRequestHandler):
         n=int(self.headers.get("Content-Length",0))
         return json.loads(self.rfile.read(n).decode()) if n>0 else {}
 
-    def _upload_zu_gross(self, grenze):
-        """True (und 413 gesendet), wenn der Upload groesser als `grenze` ist.
-        Der Rest der Anfrage wird nicht gelesen - deshalb Verbindung schliessen."""
-        if int(self.headers.get("Content-Length",0) or 0) <= grenze: return False
+    def _ablehnen(self, code, msg):
+        """Fehler senden, ohne den Body zu verwenden. Er wird danach verworfen (nicht
+        gespeichert): Schliesst der Server die Verbindung, solange der Browser noch
+        sendet, kommt dort nur "Verbindung abgebrochen" statt der Meldung an."""
         self.close_connection=True
-        self._err(413, f"Datei zu groß (höchstens {grenze // (1024*1024)} MB)")
+        self._err(code,msg)
+        try:
+            self.wfile.flush()
+            rest=min(int(self.headers.get("Content-Length",0) or 0), ABLEHNEN_LESEN_MAX)
+            self.connection.settimeout(10)
+            while rest>0:
+                teil=self.rfile.read(min(rest,1<<16))
+                if not teil: break
+                rest-=len(teil)
+        except (OSError,ValueError): pass
+
+    def _upload_zu_gross(self, grenze):
+        """True (und 413 gesendet), wenn der Upload groesser als `grenze` ist."""
+        if int(self.headers.get("Content-Length",0) or 0) <= grenze: return False
+        self._ablehnen(413, f"Datei zu groß (höchstens {grenze // (1024*1024)} MB)")
         return True
 
     def _rraw(self):
@@ -886,8 +902,9 @@ class Handler(BaseHTTPRequestHandler):
         Ersteinrichtung/Reset) - die schicken application/x-www-form-urlencoded,
         kein JSON."""
         from urllib.parse import parse_qs
-        n=int(self.headers.get("Content-Length",0))
-        if n<=0: return {}
+        try: n=int(self.headers.get("Content-Length",0))
+        except ValueError: n=0
+        if n<=0 or n>FORM_MAX_BYTES: return {}
         try:
             rohdaten=self.rfile.read(n).decode()
             return {k:v[0] for k,v in parse_qs(rohdaten).items()}
@@ -1017,19 +1034,19 @@ class Handler(BaseHTTPRequestHandler):
         if p=="/zuruecksetzen": return self._post_zuruecksetzen()
         zugang=self._zugang_pruefen()
         if zugang is None: return self._redirect("/einrichten")
-        if zugang is False: return self._err(403,"Nicht angemeldet")
+        if zugang is False: return self._ablehnen(403,"Nicht angemeldet")
         if p.startswith("/api/"): return self._api(self.api_post, p)
         self._err(404,"Not found")
 
     def do_PUT(self):
         zugang=self._zugang_pruefen()
-        if zugang is not True: return self._err(403,"Nicht angemeldet")
+        if zugang is not True: return self._ablehnen(403,"Nicht angemeldet")
         if self.path.startswith("/api/"): return self._api(self.api_put, self.path)
         self._err(404,"Not found")
 
     def do_DELETE(self):
         zugang=self._zugang_pruefen()
-        if zugang is not True: return self._err(403,"Nicht angemeldet")
+        if zugang is not True: return self._ablehnen(403,"Nicht angemeldet")
         if self.path.startswith("/api/"): return self._api(self.api_delete, self.path)
         self._err(404,"Not found")
 
@@ -1390,6 +1407,9 @@ class Handler(BaseHTTPRequestHandler):
             elif tabelle=="sirup_calc":
                 werte["createdAt"]=body.get("createdAt","") or jetzt
             if not werte.get("createdAt"): werte["createdAt"]=jetzt
+            if tabelle=="entries" and not werte["date"]:
+                # ohne Datum rutscht ein Eintrag ans Ende der Stockkarte
+                werte["date"]=datetime.now().strftime("%Y-%m-%d")
             zeile_einfuegen(con, tabelle, werte)
             if tabelle=="sirup_calc":
                 con.execute("DELETE FROM sirup_calc WHERE id NOT IN (SELECT id FROM sirup_calc ORDER BY createdAt DESC LIMIT 20)")
@@ -1421,6 +1441,7 @@ class Handler(BaseHTTPRequestHandler):
         if tabelle=="entries":
             old=con.execute("SELECT photos,photoIds FROM entries WHERE id=?",(rid,)).fetchone()
             alte_fotos=photo_ids(entry_photos(old)) if old else []
+            if not werte["date"]: del werte["date"]  # leeres Datum: das bisherige behalten
         elif tabelle=="honey_stir_entries":
             old=con.execute("SELECT photos FROM honey_stir_entries WHERE id=?",(rid,)).fetchone()
             alte_fotos=photo_ids(json.loads(old["photos"] or "[]")) if old else []
@@ -1477,6 +1498,7 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("DELETE FROM honey_stir_entries WHERE id=?",(rid,))
                 if e: delete_photos(con,photo_ids(json.loads(e["photos"] or "[]")))
             elif kind=="honey_products":
+                self._produkt_in_verkaeufen_merken(con,rid)
                 con.execute("DELETE FROM honey_products WHERE id=?",(rid,))
             elif kind=="honey_sales":
                 con.execute("DELETE FROM honey_sales WHERE id=?",(rid,))
@@ -1484,6 +1506,19 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("DELETE FROM honey_costs WHERE id=?",(rid,))
             con.commit(); self._json({"ok":True})
         finally: con.close()
+
+    def _produkt_in_verkaeufen_merken(self, con, pid):
+        """Vor dem Loeschen Glasgroesse und Art in die Verkaufszeilen schreiben, sonst
+        zaehlen alte Verkaeufe in der Auswertung als "Sonstiges" mit 0 kg Honig."""
+        p=con.execute("SELECT sizeGrams,kind FROM honey_products WHERE id=?",(pid,)).fetchone()
+        if not p: return
+        for v in con.execute("SELECT id,items FROM honey_sales WHERE items LIKE ?",(f"%{pid}%",)).fetchall():
+            try: items=json.loads(v["items"] or "[]")
+            except ValueError: continue
+            for it in items:
+                if isinstance(it,dict) and it.get("productId")==pid:
+                    it["sizeGrams"]=p["sizeGrams"]; it["kind"]=p["kind"]
+            con.execute("UPDATE honey_sales SET items=? WHERE id=?",(json.dumps(items),v["id"]))
 
     def api_backup(self, con, fmt=""):
         """Export als JSON (nur Daten) oder mit format=zip als ZIP: backup.json +

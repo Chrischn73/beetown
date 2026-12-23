@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.64';
+const APP_VERSION = 'v2.9.65';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -323,6 +323,11 @@ function parseDecimal(str) {
     s = s.replace(/[.,]/g,''); // 1.250.000
   }
   return parseFloat(s.replace(',','.'));
+}
+/* Geldbetrag parsen: "1.250" sind hier 1250 Euro, nicht 1,25 (bei kg und Liter bleibt es 1,25). */
+function parseGeld(str) {
+  const s = String(str==null?'':str).replace(/[\s€]/g,'');
+  return /^-?[1-9]\d{0,2}\.\d{3}$/.test(s) ? parseFloat(s.replace('.','')) : parseDecimal(s);
 }
 /* Automatische Kommasetzung bei Gewichtseingaben: wer am Handy tippt, spart sich das
    Komma - die Trennung sitzt immer nach der zweiten Stelle (1234 -> 12,34, 123 -> 12,3,
@@ -1108,10 +1113,10 @@ async function renderRequeue() {
     if(y===curYear){
       const it = l[y][id];
       const c = await apiGet('./api/colonies/'+id);
-      const off = it?.done || (!it?.manual && (it?.removedCriteria||[]).length);
+      const off = it?.done || !requeueItemVisible(it, Object.keys(auto[y]?.[id]||{}));
       if(c && off && c.requeueFlag) await putColony(c,{...c,requeueFlag:0,requeueReasons:'[]',requeueNote:''});
     }
-    renderRequeue();
+    if(nav.view==='requeue') renderRequeue();
   };
   const split = (v)=>v.split('|');
   app.querySelectorAll('[data-rq-open]').forEach(el=>el.onclick=()=>{
@@ -1506,6 +1511,7 @@ function go(view, params={}) {
   if(view==='colony' && !('backScrollY' in cleanParams)) cleanParams.backScrollY = undefined;
   if(view==='apiaries' && !('searchQuery' in cleanParams)) cleanParams.searchQuery = undefined;
   if(view==='sirupcalc' && !('prefillTarget' in cleanParams)) cleanParams.prefillTarget = undefined;
+  if(view==='sirupcalc' && !('prefillRatio' in cleanParams)) cleanParams.prefillRatio = undefined;
   if(!('from' in cleanParams)) cleanParams.from = undefined;
   if(!('fromParams' in cleanParams)) cleanParams.fromParams = undefined;
   nav={...nav,...cleanParams,view};
@@ -1969,7 +1975,7 @@ async function renderApiaries() {
   document.querySelectorAll('.reminder-del').forEach(b=>b.onclick=async()=>{
     if(!confirm('Erinnerung löschen?')) return;
     await api('DELETE','./api/reminders/'+b.dataset.id);
-    renderApiaries();
+    if(nav.view==='apiaries') renderApiaries();
   });
   document.querySelectorAll('.reminder-mute-btn').forEach(b=>b.onclick=()=>{
     snoozeReminder(b.dataset.id, parseInt(b.dataset.hours));
@@ -1978,7 +1984,7 @@ async function renderApiaries() {
   document.querySelectorAll('.reminder-done-btn').forEach(b=>b.onclick=async()=>{
     const r = reminders.find(x=>x.id===b.dataset.id);
     if(r) await markReminderDone(r);
-    renderApiaries();
+    if(nav.view==='apiaries') renderApiaries();
   });
   /* Beim Zurückspringen aus einem Suchergebnis: Suche + Position wiederherstellen. Bewusst
      ganz am Ende - die Suche dauert, bis dahin sollen alle Knoepfe schon funktionieren. */
@@ -2211,7 +2217,11 @@ function computeInitialDueDate(r) {
   return today;
 }
 async function markReminderDone(r) {
-  const next = computeNextDueDate(r);
+  /* Ueberfaellige Wiederholung: verpasste Termine ueberspringen, der naechste liegt nach heute */
+  let next = computeNextDueDate(r);
+  while(next && next <= todayInput()) next = computeNextDueDate({...r, dueDate: next});
+  if(!next && r.repeatMode && r.repeatMode!=='none')
+    throw apiFehler('Bei dieser Erinnerung fehlt die Angabe zur Wiederholung – bitte erst bearbeiten.');
   if(next) await api('PUT','./api/reminders/'+r.id, {...r, dueDate: next});
   else await api('DELETE','./api/reminders/'+r.id);
 }
@@ -2246,6 +2256,8 @@ function reminderForm(existing, apiaries, after) {
       const repeatWeekdays = chosenWeekdays;
       const repeatIntervalWeeks = parseInt(data.repeatIntervalWeeks)||0;
       const repeatMonthDay = parseInt(data.repeatMonthDay)||0;
+      if(repeatMode==='interval' && repeatIntervalWeeks<1) return alert('Bitte angeben, alle wie viele Wochen erinnert werden soll.');
+      if(repeatMode==='monthday' && (repeatMonthDay<1 || repeatMonthDay>31)) return alert('Bitte einen Tag im Monat zwischen 1 und 31 angeben.');
       /* Ohne Datum wuerde eine wiederkehrende Erinnerung nie ausgeloest (isReminderDue()
          braucht ein dueDate) - deshalb bei leerem Feld ein erstes Faelligkeitsdatum berechnen. */
       const dueDate = data.dueDate || (repeatMode!=='none' ? computeInitialDueDate({repeatMode,repeatWeekdays,repeatIntervalWeeks,repeatMonthDay}) : '');
@@ -2626,16 +2638,21 @@ async function colonyForm(apiaryId, existing) {
 
   if(existing){
     const ab=document.getElementById('m-archive');
+    /* Diese Knoepfe schliessen das Formular, ohne es zu speichern */
+    const eingabenVerwerfen=()=>!ab?.closest('.modal-back')?._geaendert?.()
+      || confirm('Die Änderungen im Formular sind noch nicht gespeichert und gehen verloren. Trotzdem fortfahren?');
     if(ab) ab.onclick=async()=>{
+      if(!eingabenVerwerfen()) return;
       if(!confirm('Volk ins Archiv verschieben?')) return;
       ab.disabled=true;
       try{ await api('POST','./api/colonies/'+existing.id+'/archive'); document.querySelector('.modal-back')?.remove(); go('colonies',{apiaryId}); }
       catch(err){alert('Fehler: '+err.message);ab.disabled=false;}
     };
     const rq=document.getElementById('m-requeue');
-    if(rq) rq.onclick=()=>{ document.querySelector('.modal-back')?.remove(); requeueForm(existing,apiaryId); };
+    if(rq) rq.onclick=()=>{ if(!eingabenVerwerfen()) return; document.querySelector('.modal-back')?.remove(); requeueForm(existing,apiaryId); };
     const br=document.getElementById('m-breed');
     if(br) br.onclick=async()=>{
+      if(!eingabenVerwerfen()) return;
       await putColony(existing,{...existing,breedFlag:existing.breedFlag?0:1});
       document.querySelector('.modal-back')?.remove(); zurVoelkerliste();
     };
@@ -2795,9 +2812,11 @@ function entryForm(colonyId, existing, colony, allEntries) {
 
   const FUETTER_TYPES    = ['Zuckerwasser (1 : 1,2)','Zuckerwasser (1 : 1)','Zuckerwasser (3 : 2)','Sirup'];
 
-  const curStage = colony ? (parseInt(colony.demareeStage)||0) : 0;
+  /* abgeschlossenes Verfahren (z. B. Vorjahr) -> wieder bei Stufe 1 anfangen */
+  const demareeLaeuft = !!colony?.demareeStage && !colony.demareeEndedAt;
+  const curStage = demareeLaeuft ? (parseInt(colony.demareeStage)||0) : 0;
   const nextStage = Math.min(curStage+1, 5);
-  const demareeButtonLabel = colony?.demareeStage ? `🔄 Demaree → Stufe ${nextStage}` : `🔄 Demaree starten (Stufe 1)`;
+  const demareeButtonLabel = demareeLaeuft ? `🔄 Demaree → Stufe ${nextStage}` : `🔄 Demaree starten (Stufe 1)`;
   let demareeActionVal = existing?.demareeAction || '';
   const oxBlockInfoCur = colony ? oxalBlockInfo(colony) : null;
   const oxNextStage = (!colony?.oxalBlockStage || oxBlockInfoCur?.done) ? 1 : (parseInt(colony.oxalBlockStage)||0)+1;
@@ -2811,6 +2830,12 @@ function entryForm(colonyId, existing, colony, allEntries) {
   let entryFutterkranzprobe    = existing?.obs?.includes('futterkranzprobe')    || false;
   let entryKoeniginAbgedrueckt = existing?.obs?.includes('koeniginabgedrueckt') || false;
   let entryWabenPositions = (existingExtra.wabenPositions||[]).slice();
+  /* neuester ANDERER Eintrag des Volks, auf den die Pruefung zutrifft */
+  const neuesterMit = (pruef)=>(allEntries||[]).filter(e=>e.id!==existing?.id && e.date && pruef(e))
+    .sort((a,b)=>b.date.localeCompare(a.date))[0];
+  /* Stammt das am Volk stehende Gewicht von diesem Eintrag? */
+  const gewichtVonHier = !!existing && !!colony && !!existingExtra.gewicht && colony.currentWeightDate===existing.date
+    && parseFloat(colony.currentWeight)===parseFloat(existingExtra.gewicht);
 
   openModal(existing?'Eintrag bearbeiten':'Neuer Eintrag',`
     ${obsTogglesHTML(obs,swarmCounts,selectValues,{temper:existing?.temper||'---', strength:existing?.strength||'---', food:existing?.food||'---'})}
@@ -2913,10 +2938,19 @@ function entryForm(colonyId, existing, colony, allEntries) {
         syncDateField(entryWeiselprobe,  'weiselprobe',  'weiselprobeDate');
         syncDateField(entryKaefigung,    'kaefigung',    'kaefigungDate');
         syncDateField(entryKoeniginFrei, 'koeniginFrei', 'koeniginFreiDate');
-        if(data.gewicht){
-          const unveraendert = !!existing && String(existingExtra.gewicht||'') === String(data.gewicht) && !dateChanged;
+        const gewichtUnveraendert = !!existing && String(existingExtra.gewicht||'') === String(data.gewicht||'') && !dateChanged;
+        if(gewichtVonHier && !gewichtUnveraendert){
+          /* Das Gewicht am Volk stammt von DIESEM Eintrag: Datum korrigiert oder Gewicht geaendert/
+             geleert -> neuesten Stand neu bestimmen, sonst sperrt z. B. ein vertipptes
+             Zukunftsdatum alle spaeteren Wiegungen. */
+          const anderer = neuesterMit(e=>requeueEntryExtra(e).gewicht);
+          const dieserGilt = data.gewicht && (!anderer || entryDate >= anderer.date);
+          colonyUpdate.currentWeight = dieserGilt ? data.gewicht : (anderer ? String(requeueEntryExtra(anderer).gewicht) : '');
+          colonyUpdate.currentWeightDate = dieserGilt ? entryDate : (anderer ? anderer.date : '');
+          needsUpdate = true;
+        } else if(data.gewicht){
           const nichtAelter = !colony.currentWeightDate || entryDate >= colony.currentWeightDate;
-          if(!unveraendert && nichtAelter){
+          if(!gewichtUnveraendert && nichtAelter){
             colonyUpdate.currentWeight = data.gewicht;
             colonyUpdate.currentWeightDate = entryDate;
             needsUpdate = true;
@@ -2942,14 +2976,11 @@ function entryForm(colonyId, existing, colony, allEntries) {
          Eintrag zuruecksetzen (oder leeren) - sonst zeigt das Volk z. B. eine geloeschte Kaefigung. */
       if(colony){
         const upd={...colony};
-        const neuesterMit=(pruef)=>(allEntries||[]).filter(e=>e.id!==existing.id && e.date && pruef(e))
-          .sort((a,b)=>b.date.localeCompare(a.date))[0];
         [['weiselprobe','weiselprobeDate'],['kaefigung','kaefigungDate'],['koeniginFrei','koeniginFreiDate']].forEach(([key,feld])=>{
           if(!(existing.obs||[]).includes(key) || !colony[feld] || colony[feld]!==existing.date) return;
           upd[feld]=neuesterMit(e=>(e.obs||[]).includes(key))?.date||'';
         });
-        if(existingExtra.gewicht && colony.currentWeightDate===existing.date
-           && parseFloat(colony.currentWeight)===parseFloat(existingExtra.gewicht)){
+        if(gewichtVonHier){
           const vorher=neuesterMit(e=>requeueEntryExtra(e).gewicht);
           upd.currentWeight=vorher?String(requeueEntryExtra(vorher).gewicht):'';
           upd.currentWeightDate=vorher?vorher.date:'';
@@ -3544,6 +3575,8 @@ async function renderHoney() {
   function harvestModal(title, existing) {
     const curYear = new Date().getFullYear();
     const h = existing || {};
+    /* Standort inzwischen geloescht: weiter anbieten, sonst verliert die Ernte ihn beim Speichern */
+    const standortFehlt = !!h.apiaryId && !apiaries.some(a => a.id === h.apiaryId);
     /* Tracht der Ernte auch dann anbieten, wenn sie in den Einstellungen umbenannt/geloescht wurde */
     const trachtOptionen = (gewaehlt) => {
       const namen = trachtenList.map(t => t.name);
@@ -3556,6 +3589,7 @@ async function renderHoney() {
       <select class="inp" name="apiaryId">
         <option value="">– Kein Standort –</option>
         ${apiaries.map(a => `<option value="${a.id}" ${h.apiaryId===a.id?'selected':''}>${esc(a.name)}</option>`).join('')}
+        ${standortFehlt ? `<option value="${esc(h.apiaryId)}" selected>${esc(h.apiaryName||'Standort')} (gelöscht)</option>` : ''}
       </select>
       <label class="lbl">Jahr</label>
       <input class="inp" name="year" type="number" value="${h.year || curYear}" min="2000" max="2099" required>
@@ -3574,7 +3608,7 @@ async function renderHoney() {
     async (data, close, neu) => {
       if (!data.year || !data.menge) return alert('Bitte Jahr und Menge eingeben.');
       const apiaryName = data.apiaryId
-        ? (apiaries.find(a => a.id === data.apiaryId) || {}).name || ''
+        ? (apiaries.find(a => a.id === data.apiaryId) || {}).name || (data.apiaryId === h.apiaryId ? h.apiaryName : '') || ''
         : '';
       const payload = {
         year: parseInt(data.year),
@@ -3914,6 +3948,8 @@ function loadFuetterTiers(settingsObj) {
   return JSON.parse(JSON.stringify(FUETTER_TIER_DEFAULTS));
 }
 
+/* gerundet: 32.2-27.2 ergibt sonst 5.000000000000004 und damit eine Staffelstufe zu viel */
+const fehltKg = (ziel, cur) => Math.round((ziel - cur)*100)/100;
 function fuetterLiterFor(fehlt, tierKey, tiersConfig) {
   if(fehlt <= 0) return 0;
   const bands = tiersConfig[tierKey] || [];
@@ -3990,7 +4026,7 @@ async function renderFuetterungsvorschlag() {
       const cur = parseFloat(c.currentWeight);
       const ziel = parseFloat(c.zielGewicht);
       const hasCur = !isNaN(cur), hasZiel = !isNaN(ziel);
-      const fehlt = (hasCur && hasZiel) ? ziel - cur : null;
+      const fehlt = (hasCur && hasZiel) ? fehltKg(ziel, cur) : null;
       const liter = fehlt !== null ? fuetterLiterFor(fehlt, currentTier, tiersConfig) : null;
       if(liter !== null) gesamt += liter;
       const daysSince = c.currentWeightDate ? Math.floor((Date.now() - new Date(c.currentWeightDate+'T00:00:00').getTime()) / 86400000) : null;
@@ -4032,12 +4068,14 @@ async function renderFuetterungsvorschlag() {
     });
     const sirupBtn = document.getElementById('fv-open-sirupcalc');
     if(sirupBtn) sirupBtn.onclick = () => go('sirupcalc', {
-      prefillTarget: gesamt, from: 'fuetterungsvorschlag', fromParams: {restoreScrollY: window.scrollY}
+      prefillTarget: gesamt, prefillRatio: currentTier==='2:3 oder Sirup' ? '3:2' : '1:1.2', from: 'fuetterungsvorschlag', fromParams: {restoreScrollY: window.scrollY}
     });
   };
 
   const loadApiary = async(apiaryId) => {
     currentApiaryId = apiaryId;
+    /* alte Liste sofort weg, sonst bucht "Uebernehmen" bei langsamer Verbindung auf den vorigen Standort */
+    all = []; renderTable();
     const colsData = await apiGet('./api/colonies?apiaryId=' + apiaryId);
     if(veraltet() || currentApiaryId !== apiaryId) return; // inzwischen anderer Standort/andere Seite
     all = colsData.filter(c => !isBkName(c.name));
@@ -4300,7 +4338,8 @@ async function renderSirupCalc() {
      (z. B. Fütterungsvorschlag "Gesamtmengen") - direkt mit ausrechnen, nicht nur eintragen. */
   if(nav.prefillTarget){
     document.getElementById('sirup-target-input').value = fmtNum(nav.prefillTarget);
-    nav.prefillTarget = undefined;
+    if(SIRUP_RATIOS[nav.prefillRatio]) ratioSelect.value = nav.prefillRatio;
+    nav.prefillTarget = nav.prefillRatio = undefined;
     document.getElementById('btn-calc-target').click();
   }
   await loadHistory();
@@ -4613,8 +4652,16 @@ function openVarroaEditModal(it) {
     close();
     renderVarroaHistory();
   }, async(close) => {
-    if(!confirm('Diese Zählung wirklich löschen?')) return;
-    await api('DELETE','./api/entries/'+it.id);
+    /* Milbenzahl in einer Durchsicht o. ae.: nur die Zahl entfernen. Frueher verschwand der
+       ganze Stockkarten-Eintrag samt Notizen und Fotos. */
+    if(it.type!=='Varroa-Zählung'){
+      if(!confirm(`Milbenzahl aus dem Eintrag „${it.type||'ohne Art'}“ vom ${fmtDate(it.date)} entfernen? Der Eintrag selbst und seine Fotos bleiben erhalten.`)) return;
+      await api('PUT','./api/entries/'+it.id, {...it, varroaCount:'', varroaAnts:0});
+    } else {
+      const fotos=(it.photos||[]).length;
+      if(!confirm(`Diese Zählung wirklich löschen?${fotos?` ${fotos===1?'Das Foto wird':`Die ${fotos} Fotos werden`} mitgelöscht.`:''}`)) return;
+      await api('DELETE','./api/entries/'+it.id);
+    }
     close();
     renderVarroaHistory();
   });
@@ -4740,7 +4787,7 @@ async function renderGewicht() {
           const ziel = parseFloat(c.zielGewicht);
           const hasCur = !isNaN(cur);
           const hasZiel = !isNaN(ziel);
-          const fehlt = (hasCur && hasZiel) ? ziel - cur : null;
+          const fehlt = (hasCur && hasZiel) ? fehltKg(ziel, cur) : null;
           const fehltText = fehlt === null ? '–' : (fehlt > 0 ? fmtKg(fehlt) : '✓');
           const fehltColor = fehlt === null ? 'var(--ink-soft)' : (fehlt > 0 ? 'var(--ink)' : 'var(--ok,#2f9e44)');
           const needsWeighing = onlyUnweighedMode && !recentlyWeighed(c);
@@ -4944,7 +4991,8 @@ async function renderGewicht() {
           <div style="margin-top:.15rem;font-size:1.25rem;font-weight:800">${diffSign}${fmtKg(Math.abs(diff))} kg</div>`;
       }
       showToast(toastMsg, 6000, true);
-      loadColony(findStepIndex(idx));
+      /* Waehrend des Speicherns schon weitergesprungen? Dann die neue Eingabe nicht wegwischen. */
+      if(c===savedColony) loadColony(findStepIndex(idx));
     };
 
     stepBtn.onclick = () => { if(stage===1) advanceToTeil2(); else doSave(); };
@@ -5004,7 +5052,7 @@ function printGewichtList(all, fmtKg) {
     const ziel = parseFloat(c.zielGewicht);
     const hasCur = !isNaN(cur);
     const hasZiel = !isNaN(ziel);
-    const fehlt = (hasCur && hasZiel) ? ziel - cur : null;
+    const fehlt = (hasCur && hasZiel) ? fehltKg(ziel, cur) : null;
     const fehltText = fehlt === null ? '–' : (fehlt > 0 ? fmtKg(fehlt) : '✓');
     return `<tr>
       <td>${esc(c.name)}</td>
@@ -5311,9 +5359,9 @@ async function renderVerkauf(){
 
     const verkaufId = neueId(), verkaufBtn = document.getElementById('vk-save');
     verkaufBtn.onclick = async () => {
-      if(totalInput.value.trim() && isNaN(parseDecimal(totalInput.value))) return alert('Der Betrag ist keine gültige Zahl.');
+      if(totalInput.value.trim() && isNaN(parseGeld(totalInput.value))) return alert('Der Betrag ist keine gültige Zahl.');
       let items = activeProducts.filter(p=>qty[p.id]>0).map(p=>({productId:p.id, productName:p.name, qty:qty[p.id], unitPrice:p.price}));
-      const total = parseDecimal(totalInput.value) || 0;
+      const total = parseGeld(totalInput.value) || 0;
       if(items.length===0 && total<=0) return alert('Bitte mindestens ein Produkt antippen oder einen Betrag eingeben.');
       const date = document.getElementById('vk-date').value || todayInput();
       const category = document.getElementById('vk-category').value;
@@ -5377,13 +5425,14 @@ async function renderVerkauf(){
        den aktuellen Produktnamen - sonst verlieren Alt-Verkaufszeilen, deren gespeicherter
        productName nach einer Produkt-Umbenennung nicht mehr zum aktuellen Namen passt, ihren
        kg-Beitrag (Stk/Betrag bleiben korrekt, da die unabhaengig von der Produktliste sind).
-       Name-Lookup nur noch als Fallback fuer inzwischen geloeschte Produkte. */
+       Geloeschte Produkte: Der Server schreibt Glasgroesse und Art beim Loeschen in die
+       Verkaufszeilen (it.sizeGrams, it.kind); Name-Lookup nur noch als letzter Fallback. */
     const gramsById = {}; products.forEach(p=>{ gramsById[p.id]=p.sizeGrams; });
     const gramsByName = {}; products.forEach(p=>{ gramsByName[p.name]=p.sizeGrams; });
     const gramsForCol = (c) => {
       for(const s of filtered){
         const it = s.items.find(i=>i.productName===c);
-        if(it) return gramsById[it.productId] ?? gramsByName[c] ?? 0;
+        if(it) return gramsById[it.productId] ?? it.sizeGrams ?? gramsByName[c] ?? 0;
       }
       return 0;
     };
@@ -5395,7 +5444,7 @@ async function renderVerkauf(){
     const kindForCol = (c) => {
       for(const s of filtered){
         const it = s.items.find(i=>i.productName===c);
-        if(it) return kindById[it.productId] ?? kindByName[c] ?? 'sonstige';
+        if(it) return kindById[it.productId] ?? it.kind ?? kindByName[c] ?? 'sonstige';
       }
       return 'sonstige';
     };
@@ -5496,7 +5545,8 @@ async function renderVerkauf(){
             if(!confirm('Diesen Verkauf wirklich löschen?')) return;
             await api('DELETE','./api/honey_sales/'+btn.dataset.del);
             sales = sales.filter(s=>s.id!==btn.dataset.del);
-            closeFs(); drawVerkaeufe();
+            closeFs();
+            if(!veraltet() && activeTab==='verkaeufe') drawVerkaeufe();
           };
         });
       };
@@ -5562,7 +5612,7 @@ async function renderVerkauf(){
         if(!confirm('Diesen Verkauf wirklich löschen?')) return;
         await api('DELETE','./api/honey_sales/'+btn.dataset.del);
         sales = sales.filter(s=>s.id!==btn.dataset.del);
-        drawVerkaeufe();
+        if(!veraltet() && activeTab==='verkaeufe') drawVerkaeufe();
       };
     });
   }
@@ -5597,8 +5647,8 @@ async function renderVerkauf(){
       <input class="inp" id="sale-edit-total" name="total" type="text" inputmode="decimal" value="${fmtGeld(s.total)}">
       ${textareaField('Notiz','notes',s.notes)}
     `, async(data,close)=>{
-      if(data.total.trim() && isNaN(parseDecimal(data.total))) return alert('Der Betrag ist keine gültige Zahl.');
-      const total = parseDecimal(data.total)||0;
+      if(data.total.trim() && isNaN(parseGeld(data.total))) return alert('Der Betrag ist keine gültige Zahl.');
+      const total = parseGeld(data.total)||0;
       const payload = {date:data.date||s.date, category:data.category, buyerName:data.buyerName, items: items.filter(it=>it.productId), total, notes:data.notes};
       await api('PUT','./api/honey_sales/'+s.id, payload);
       Object.assign(s, payload, {updatedAt:new Date().toISOString()});
@@ -5617,7 +5667,7 @@ async function renderVerkauf(){
       if(!delta) return;
       const el = document.getElementById('sale-edit-total');
       if(!el) return;
-      el.value = fmtGeld((parseDecimal(el.value)||0) + delta);
+      el.value = fmtGeld((parseGeld(el.value)||0) + delta);
     };
     const wireItemRows = () => {
       itemsListRoot.querySelectorAll('.sale-item-product').forEach(sel=>{
@@ -5645,7 +5695,7 @@ async function renderVerkauf(){
         inp.onchange = () => {
           const idx = parseInt(inp.dataset.idx);
           const before = items[idx].qty*items[idx].unitPrice;
-          items[idx].unitPrice = parseDecimal(inp.value)||0;
+          items[idx].unitPrice = parseGeld(inp.value)||0;
           adjustTotal(items[idx].qty*items[idx].unitPrice - before);
         };
       });
@@ -5719,7 +5769,7 @@ async function renderVerkauf(){
         if(!confirm('Diesen Kosten-Eintrag wirklich löschen?')) return;
         await api('DELETE','./api/honey_costs/'+btn.dataset.del);
         costs = costs.filter(c=>c.id!==btn.dataset.del);
-        drawKosten();
+        if(!veraltet() && activeTab==='kosten') drawKosten();
       };
     });
   }
@@ -5737,8 +5787,8 @@ async function renderVerkauf(){
       <label class="lbl">Notiz</label>
       <input class="inp" name="notes" type="text" value="${esc(c?c.notes:'')}">
     `, async(data,close,neu)=>{
-      if(data.amount.trim() && isNaN(parseDecimal(data.amount))) return alert('Der Betrag ist keine gültige Zahl.');
-      const amount = parseDecimal(data.amount)||0;
+      if(data.amount.trim() && isNaN(parseGeld(data.amount))) return alert('Der Betrag ist keine gültige Zahl.');
+      const amount = parseGeld(data.amount)||0;
       const payload = {date:data.date||todayInput(), description:data.description, supplier:data.supplier, amount, notes:data.notes};
       if(isNew){
         const res = await api('POST','./api/honey_costs', {...payload, neueId:neu});
@@ -5837,14 +5887,14 @@ async function renderVerkauf(){
       </div>
     `, async(data,close,neu)=>{
       if(!data.name) return alert('Bitte einen Namen eingeben.');
-      if(data.price.trim() && isNaN(parseDecimal(data.price))) return alert('Der Preis ist keine gültige Zahl.');
+      if(data.price.trim() && isNaN(parseGeld(data.price))) return alert('Der Preis ist keine gültige Zahl.');
       const colorEnabled = document.getElementById('vk-product-color-enabled').checked;
       const color = colorEnabled ? document.getElementById('vk-product-color-input').value : '';
       const kindVal = document.getElementById('vk-product-kind').value;
       const giftSetVarieties = parseInt(document.getElementById('vk-product-giftset').value)||0;
       const giftSetProductIds = giftSetVarieties ? [...document.querySelectorAll('#vk-product-giftset-products input[type=checkbox]:checked')].map(el=>el.value) : [];
       if(giftSetVarieties && giftSetProductIds.length===0) return alert('Bitte mindestens ein Produkt für das Geschenkset auswählen.');
-      const payload = { name:data.name, price:parseDecimal(data.price)||0, sizeGrams:parseInt(data.sizeGrams)||0, active: document.getElementById('vk-product-active').checked, color, kind: kindVal, giftSetVarieties, giftSetProductIds };
+      const payload = { name:data.name, price:parseGeld(data.price)||0, sizeGrams:parseInt(data.sizeGrams)||0, active: document.getElementById('vk-product-active').checked, color, kind: kindVal, giftSetVarieties, giftSetProductIds };
       if(isNew){
         const res = await api('POST','./api/honey_products', {...payload, neueId:neu});
         products.push({id:res.id, ...payload, sortOrder:products.length, createdAt:new Date().toISOString()});
@@ -5857,6 +5907,7 @@ async function renderVerkauf(){
       if(!confirm('Dieses Produkt wirklich löschen? Bereits erfasste Einnahmen bleiben davon unberührt.')) return;
       await api('DELETE','./api/honey_products/'+p.id);
       products = products.filter(x=>x.id!==p.id);
+      sales = await apiGet('./api/honey_sales').catch(()=>sales); // Verkaufszeilen tragen jetzt Glasgroesse und Art
       close(); drawProdukte();
     });
     document.getElementById('vk-product-color-enabled').onchange = (e) => {
@@ -5956,7 +6007,7 @@ async function renderArchive() {
     const c=list.find((x)=>x.id===b.dataset.delete);
     if(!confirm(`„${c?.name||'Dieses Volk'}" endgültig aus dem Archiv löschen? Alle Einträge und Fotos werden unwiderruflich mitgelöscht.`)) return;
     await api('DELETE','./api/colonies/'+b.dataset.delete);
-    renderArchive();
+    if(nav.view==='archive') renderArchive();
   });
 }
 
@@ -6345,7 +6396,7 @@ async function renderSettings() {
     try {
       const r = await api('POST','./api/entries/clear-fuetterung',{});
       alert((r.deleted||0)+' Fütterungs-Einträge entfernt.');
-      renderSettings();
+      if(nav.view==='settings') renderSettings();
     } catch(err) { alert('Fehler: '+err.message); }
   });
 
@@ -6354,7 +6405,7 @@ async function renderSettings() {
     try {
       await api('POST','./api/colonies/clear-honigraeume',{});
       alert('Honigräume bei allen Völkern entfernt.');
-      renderSettings();
+      if(nav.view==='settings') renderSettings();
     } catch(err) { alert('Fehler: '+err.message); }
   });
 
@@ -6363,7 +6414,7 @@ async function renderSettings() {
     try {
       await api('POST','./api/colonies/clear-demaree',{});
       alert('Demaree-Status bei allen Völkern zurückgesetzt.');
-      renderSettings();
+      if(nav.view==='settings') renderSettings();
     } catch(err) { alert('Fehler: '+err.message); }
   });
 
@@ -6372,7 +6423,7 @@ async function renderSettings() {
     try {
       await api('POST','./api/colonies/clear-oxalblock',{});
       alert('Oxalsäure-Blockbehandlung bei allen Völkern zurückgesetzt.');
-      renderSettings();
+      if(nav.view==='settings') renderSettings();
     } catch(err) { alert('Fehler: '+err.message); }
   });
 
@@ -6381,7 +6432,7 @@ async function renderSettings() {
     try {
       await api('POST','./api/colonies/clear-umlarv',{});
       alert('Königinnenzucht-Datum bei allen Völkern zurückgesetzt.');
-      renderSettings();
+      if(nav.view==='settings') renderSettings();
     } catch(err) { alert('Fehler: '+err.message); }
   });
   document.querySelectorAll('[data-edit-scale]').forEach((b)=>{ const s=scales.find((x)=>x.id===b.dataset.editScale); b.onclick=()=>scaleForm(s,()=>renderSettings()); });
@@ -6537,6 +6588,9 @@ async function renderSettings() {
   let settingsSaveTimer=null, gespeichert={};
   async function saveSettingsNow(){
     clearTimeout(settingsSaveTimer); settingsSaveTimer=null;
+    /* Seite schon verlassen (das Entfernen eines Felds mit Fokus loest noch ein "change" aus):
+       Die Felder fehlen dann, und der Betriebsname wuerde leer gespeichert. */
+    if(!settingsRoot.isConnected) return;
     /* Nur geaenderte Werte schicken: So ueberschreibt eine laenger offene Seite nicht, was
        inzwischen auf einem anderen Geraet eingestellt wurde. */
     const stand=collectSettingsPayload(), payload={};
@@ -6779,6 +6833,7 @@ function openModal(title,bodyHTML,onSave,onDelete,noBackdropClose=false){
   let initialValues=snapshotFormValues(form);
   queueMicrotask(()=>{ initialValues=snapshotFormValues(form); });
   const close=()=>{ back.remove(); ladeNeuWennFaellig(); };
+  back._geaendert=()=>formIsDirty(form,initialValues);
   const closeGuarded=()=>{
     if((fotos.laufend>0 || formIsDirty(form,initialValues)) && !confirm('Ohne zu speichern schließen?')) return;
     close();

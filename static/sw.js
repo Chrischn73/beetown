@@ -1,12 +1,19 @@
 /* Service-Worker: App-Hülle offline verfügbar, API-Aufrufe immer live (Netzwerk). */
-const CACHE = 'beetown-shell-v2.9.64';
+const CACHE = 'beetown-shell-v2.9.65';
 const SHELL = [
   './', './index.html', './app.js', './varroa.js', './styles.css', './manifest.json',
   './icon-192.png', './icon-512.png',
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  /* Nicht addAll(): Ist die Anmeldung abgelaufen, leitet der Server auf /login um, und die
+     Login-Seite laege als "app.js" im Cache (weisse Seite bis zur naechsten Version). Dann
+     lieber die Installation abbrechen - die alte Version bleibt aktiv, spaeter neuer Versuch. */
+  e.waitUntil(caches.open(CACHE).then((c) => Promise.all(SHELL.map(async (pfad) => {
+    const r = await fetch(pfad);
+    if (!r.ok || r.redirected) throw new Error('App-Datei nicht abrufbar: ' + pfad);
+    await c.put(pfad, r);
+  }))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
