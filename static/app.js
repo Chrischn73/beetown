@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.68';
+const APP_VERSION = 'v2.9.69';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -3640,7 +3640,7 @@ function printAllList(all, settings) {
       <thead><tr>${headers.map(h=>`<th>${h}</th>`).join('')}</tr></thead>
       <tbody>${rows}</tbody>
     </table>
-    <script>window.onload=()=>{window.print();}<\/script>
+    ${DRUCK_FUSS}
     </body></html>`;
 
   const w = window.open('', '_blank');
@@ -3830,6 +3830,23 @@ async function renderHoney() {
     };
   });
 }
+
+/* Fuß jeder Druckseite. Das iPhone startet den Druck nicht zuverlässig von selbst, deshalb
+   gibt es dort nur den Knopf. Am PC öffnet sich der Druckdialog wie bisher automatisch. */
+const DRUCK_FUSS = `
+    <style>
+      .druckleiste{position:fixed;left:0;right:0;bottom:0;padding:.6em;background:#fff;border-top:1px solid #999;text-align:center;font:16px Arial,sans-serif}
+      .druckleiste button{font:inherit;font-weight:700;padding:.6em 1.4em;margin:0 .3em .3em}
+      .druckleiste div{font-size:.8em;color:#555}
+      @media (hover:none){.druckleiste{font-size:34px}}
+      @media screen{body{padding-bottom:7em}}
+      @media print{.druckleiste{display:none}}
+    </style>
+    <div class="druckleiste"><button onclick="window.print()">🖨 Drucken</button><button onclick="window.close()">Schließen</button>
+      <div>Passiert nichts? Teilen-Symbol antippen, dann „Drucken“.</div></div>
+    <script>
+      window.onload=()=>{ if(!/iPhone|iPad|iPod/.test(navigator.userAgent) && !(/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints>1)) window.print(); };
+    <\/script>`;
 
 /* ---------- Abfüllung: Eimer (Lose) und gefüllte Gläser (seit v2.9.67) ----------
    Die Gläser meldet der Honigabfüller (HaniMandl) selbst, siehe Handler.abfueller() in
@@ -4101,6 +4118,7 @@ async function renderAbfuellLos() {
         ${los.notes?`<div style="margin-top:.4rem;white-space:pre-wrap;font-size:.85rem">${esc(los.notes)}</div>`:''}
       </div>
     </div>
+    <button class="btn btn-ghost" id="btn-etiketten" style="margin-bottom:.4rem">🏷 Etiketten drucken</button>
     ${glaeser.length ? '<button class="btn btn-primary" id="btn-print-los" style="margin-bottom:.4rem">🖨 Abfüllprotokoll drucken</button>' : ''}
     ${tage.map((t, i) => `
       <h2 class="section-h">${t.tag ? fmtDate(t.tag) : 'Zeit unbekannt'} · ${glaeserText(t.glaeser.length)}</h2>
@@ -4115,6 +4133,7 @@ async function renderAbfuellLos() {
         </li>`).join('')}</ul>`).join('')}`;
 
   document.getElementById('btn-edit-los').onclick = () => losForm(los, settings, neuZeichnen, () => { if (nav.view==='abfuelllos') go('abfuellung'); });
+  document.getElementById('btn-etiketten').onclick = () => etikettForm(los, settings);
   const druck = document.getElementById('btn-print-los');
   if (druck) druck.onclick = () => printAbfuellung(los, glaeser);
   app.querySelectorAll('[data-druck]').forEach(b => { b.onclick = () => printAbfuellung(los, tage[+b.dataset.druck].glaeser, true); });
@@ -4150,6 +4169,91 @@ async function renderAbfuellLos() {
         close(); neuZeichnen();
       });
   }; });
+}
+
+/* ---------- Etiketten für die Gläser (seit v2.9.69) ----------
+   Text und Bogen wie Christians LibreOffice-Vorlagen, das PDF baut etiketten_pdf() in server.py. */
+const ETIKETT_ORTE = ['Petersfehn II', 'PTown II', 'Oldenburg', 'Kleefeld', 'Rysum'];
+function etikettSorte(sorte) {
+  const s = (sorte || '').trim();
+  if (/\sflüssig$/i.test(s)) return s.replace(/\sflüssig$/i, ' flüssig aus');
+  return s + (/honig$/i.test(s) ? ' aus' : ' Honig aus');
+}
+/* Datum + Monate; gibt es den Tag dort nicht (31.08. + 18 Monate), gilt der letzte des Monats */
+function plusMonate(iso, monate) {
+  const [j, m, t] = iso.split('-').map(Number);
+  const letzter = new Date(Date.UTC(j, m - 1 + monate + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(j, m - 1 + monate, Math.min(t, letzter))).toISOString().slice(0, 10);
+}
+const etikettZeilen = (sorte, ort, mhd) => [etikettSorte(sorte), ort + ' / Deutschland', 'MHD ' + mhd.split('-').reverse().join('.')];
+/* Das iPhone zeigt ein PDF nur an und bietet dort keinen Druck an. Deshalb bekommt es denselben
+   Bogen als Druckseite mit Knopf. Maße in mm wie ETIKETT_* in server.py. */
+const istIPhone = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+function etikettDruckHTML(zeilen, breite) {
+  const texte = zeilen.map((z, n) => {
+    const groesse = Math.min(2.4694, 31 / breite(z)).toFixed(4);   /* 7 pt, höchstens 31 mm breit */
+    let s = '';
+    for (let reihe = 0; reihe < 27; reihe++) for (let spalte = 0; spalte < 5; spalte++)
+      s += `<text x="${(29.76 + spalte * 38).toFixed(2)}" y="${(18.43 + reihe * 10 + n * 2.84).toFixed(2)}" font-size="${groesse}">${esc(z)}</text>`;
+    return s;
+  }).join('');
+  return `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Etiketten</title>
+    <style>
+      @page{size:A4 portrait;margin:0}
+      html,body{margin:0;padding:0}
+      svg{display:block;width:210mm;height:296.9mm}
+    </style></head><body>
+    <svg viewBox="0 0 210 296.9" font-family="Helvetica,Arial,sans-serif" text-anchor="middle">${texte}</svg>
+    ${DRUCK_FUSS}
+    </body></html>`;
+}
+/* Textbreite bei Schriftgröße 1 */
+function textBreite(text) {
+  const c = document.createElement('canvas').getContext('2d');
+  c.font = '100px Helvetica, Arial, sans-serif';
+  return c.measureText(text).width / 100;
+}
+function etikettOrte(settings) {
+  try { const o = JSON.parse(settings.etikettOrte); if (o && typeof o === 'object') return o; } catch(_) {}
+  return {};
+}
+function etikettForm(los, settings) {
+  if (!los.honeyType) return alert('Bitte beim Eimer zuerst die Honigsorte eintragen.');
+  const gemerkt = etikettOrte(settings), zuletzt = gemerkt[los.honeyType];
+  const orte = [...new Set([...ETIKETT_ORTE, ...Object.values(gemerkt)])];
+  const mhd = [[12, '+ 1 Jahr'], [18, '+ 1,5 Jahre'], [24, '+ 2 Jahre']].map(([m, text]) => ({text, tag: plusMonate(todayInput(), m)}));
+  const back = openModal('Etiketten drucken', `
+    <label class="lbl">Mindestens haltbar bis</label>
+    <select class="inp" name="mhd">${mhd.map((o, i) => `<option value="${o.tag}" ${i===2?'selected':''}>${fmtDate(o.tag)} (heute ${o.text})</option>`).join('')}</select>
+    <label class="lbl">Ort</label>
+    <select class="inp" name="ort">${zuletzt?'':'<option value="">– bitte wählen –</option>'}${orte.map(o => `<option value="${esc(o)}" ${o===zuletzt?'selected':''}>${esc(o)}</option>`).join('')}<option value="*">Anderer Ort …</option></select>
+    <input class="inp" name="ortNeu" type="text" maxlength="40" placeholder="Ort eingeben" style="margin-top:.4rem" hidden>
+    <div class="card" style="margin-top:1rem;justify-content:center;text-align:center" id="etikett-vorschau"></div>
+    <p class="muted" style="font-size:.8rem">Ein Bogen A4 mit 135 Etiketten (32 × 10 mm). Beim Drucken „Tatsächliche Größe“ oder 100 % wählen.</p>`,
+    async (data, close) => {
+      const ort = (data.ort === '*' ? data.ortNeu : data.ort).trim();
+      if (!ort) return alert('Bitte den Ort angeben.');
+      /* Vor jedem await öffnen, sonst blockt das iPhone das neue Fenster */
+      const zeilen = etikettZeilen(los.honeyType, ort, data.mhd), iphone = istIPhone();
+      const w = window.open(iphone ? '' : './api/etiketten.pdf?' + new URLSearchParams({z1: zeilen[0], z2: zeilen[1], z3: zeilen[2]}), '_blank');
+      if (!w) return alert('Bitte Pop-ups erlauben, um zu drucken.');
+      if (iphone) { w.document.write(etikettDruckHTML(zeilen, textBreite)); w.document.close(); }
+      close();
+      if (ort === zuletzt) return;
+      const frisch = await apiGet('./api/settings');
+      settings.etikettOrte = JSON.stringify({...etikettOrte(frisch), [los.honeyType]: ort});
+      await api('POST', './api/settings', {etikettOrte: settings.etikettOrte});
+    });
+  back.querySelector('#m-save').textContent = 'Etiketten öffnen';
+  const feld = (n) => back.querySelector(`[name="${n}"]`);
+  const zeigen = () => {
+    feld('ortNeu').hidden = feld('ort').value !== '*';
+    const ort = (feld('ort').value === '*' ? feld('ortNeu').value : feld('ort').value).trim();
+    back.querySelector('#etikett-vorschau').innerHTML =
+      `<div>${esc(etikettSorte(los.honeyType))}<br>${esc(ort || '…')} / Deutschland<br>MHD ${fmtDate(feld('mhd').value)}</div>`;
+  };
+  ['mhd', 'ort', 'ortNeu'].forEach(n => { feld(n).oninput = zeigen; });
+  zeigen();
 }
 
 function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
@@ -4194,7 +4298,7 @@ function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
     ${glaeser.map((g, i) => { const ab = g.weightG - g.targetG; return `<tr><td class="r">${i+1}</td><td class="r">${g.nr}</td><td>${g.date?fmtDateTime(g.date):'unbekannt'}</td><td class="r">${g.targetG} g</td><td class="r">${g.weightG} g</td><td class="r">${ab>0?'+':ab<0?'−':''}${Math.abs(ab)} g</td><td>${esc(g.glass||'')}</td><td class="r">${g.durationS} s</td><td>${esc(g.notes||'')}</td></tr>`; }).join('')}
     </tbody></table>
     <p style="color:#555">Gewichte laut Waage des Abfüllers.</p>
-    <script>window.onload=()=>{window.print();}<\/script>
+    ${DRUCK_FUSS}
     </body></html>`;
 }
 function printAbfuellung(los, glaeser, nurTag) {
@@ -4809,7 +4913,7 @@ function printFuetterungsvorschlagList(apiaryName, tierKey, rows, gesamt, fmtKg)
     <table><thead><tr><th>Volk</th><th>Ist (kg)</th><th>Ziel (kg)</th><th>Fehlt (kg)</th><th>Menge</th></tr></thead>
     <tbody>${rowsHtml}</tbody></table>
     <div class="gesamt">Gesamt für den Stand: ${gesamt.toFixed(1).replace('.',',')} L</div>
-    <script>window.onload=()=>{window.print();}<\/script>
+    ${DRUCK_FUSS}
     </body></html>`;
   const w = window.open('', '_blank');
   if(!w){ alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
@@ -5277,7 +5381,7 @@ function printVarroaList(items) {
     <div class="sub">${items.length} Zählungen · Stand ${dateStr}</div>
     <table><thead><tr><th>Volk</th><th>Datum</th><th>Standort</th><th>Anzahl</th><th>Ameisen</th><th>Info</th></tr></thead>
     <tbody>${rowsHtml}</tbody></table>
-    <script>window.onload=()=>{window.print();}<\/script>
+    ${DRUCK_FUSS}
     </body></html>`;
   const w = window.open('', '_blank');
   if(!w){ alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
@@ -5667,7 +5771,7 @@ function printGewichtList(all, fmtKg) {
     <div class="sub">Stand: ${dateStr}</div>
     <table><thead><tr><th>Volk</th><th>Standort</th><th>Ist (kg)</th><th>Ziel (kg)</th><th>Fehlt (kg)</th></tr></thead>
     <tbody>${rows}</tbody></table>
-    <script>window.onload=()=>{window.print();}<\/script>
+    ${DRUCK_FUSS}
     </body></html>`;
   const w = window.open('', '_blank');
   if(!w){ alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
@@ -6579,7 +6683,7 @@ function printVerkaufList(filtered, cols, wj, revenue, sorten){
     <h2>Je Sorte</h2>
     <table><thead><tr><th>Sorte</th><th>Stück</th><th>kg</th><th>Betrag</th></tr></thead>
     <tbody>${sortenHtml}</tbody></table>
-    <script>window.onload=()=>{window.print();}<\/script>
+    ${DRUCK_FUSS}
     </body></html>`;
   const w = window.open('', '_blank');
   if(!w){ alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
@@ -6603,7 +6707,7 @@ function printKostenList(filtered, wj, sum){
     <div class="sub">Erstellt: ${dateStr} · Summe: ${fmtEUR(sum)}</div>
     <table><thead><tr><th>Datum</th><th>Beschreibung</th><th>Lieferant</th><th>Betrag</th><th>Notiz</th></tr></thead>
     <tbody>${rowsHtml}</tbody></table>
-    <script>window.onload=()=>{window.print();}<\/script>
+    ${DRUCK_FUSS}
     </body></html>`;
   const w = window.open('', '_blank');
   if(!w){ alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }

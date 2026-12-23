@@ -552,6 +552,58 @@ POST_CREATED_JETZT = {"scales", "trachten", "honey_harvests", "honey_stir_batche
 
 
 # ---------------------------------------------------------------------------
+# ---------- Etiketten fuer Honigglaeser (PDF, seit v2.9.69) ----------
+# Bogen mit 5 x 27 Etiketten, Raster 38 x 10 mm, nach Christians LibreOffice-Vorlagen
+# (linux-etikettenvorlage_032x010-*.odt). PDF statt HTML, weil Browser beim Drucken Raender
+# und Massstab aendern. Helvetica kennt jedes PDF-Programm, deshalb ist keine Schrift noetig.
+ETIKETT_SPALTEN, ETIKETT_REIHEN = 5, 27
+ETIKETT_MITTE_MM, ETIKETT_OBEN_MM = 29.76, 18.43   # Mitte der ersten Spalte, Grundlinie der ersten Zeile
+ETIKETT_BREIT_MM, ETIKETT_HOCH_MM = 38.0, 10.0     # Abstand von Etikett zu Etikett
+ETIKETT_ZEILE_MM, ETIKETT_TEXT_MM = 2.84, 31.0     # Zeilenabstand, groesste Textbreite (Etikett: 32 mm)
+ETIKETT_PT = 7
+# Zeichenbreiten Helvetica in 1/1000 der Schriftgroesse, cp1252 ab Zeichen 32
+HELVETICA_BREITEN = (
+    278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,
+    584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,
+    667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,
+    278,556,500,722,500,500,500,334,260,334,584,750,556,0,222,556,333,1000,556,556,333,1000,667,333,1000,0,611,0,
+    0,222,222,333,333,350,556,1000,333,1000,500,333,944,0,500,667,278,333,556,556,556,556,260,556,333,737,370,556,
+    584,0,737,552,400,549,333,333,333,576,537,333,333,333,365,556,834,834,834,611,667,667,667,667,667,667,1000,722,
+    667,667,667,667,278,278,278,278,722,722,778,778,778,778,778,584,778,722,722,722,722,667,667,611,556,556,556,556,
+    556,556,889,500,556,556,556,556,278,278,278,278,556,556,556,556,556,556,556,549,611,556,556,556,556,500,556,500,
+)
+
+def etiketten_pdf(zeilen):
+    """Ein A4-Bogen, auf jedem Etikett dieselben Zeilen, mittig. Zu lange Zeilen werden kleiner."""
+    pt=72/25.4
+    inhalt=["BT"]
+    for n,text in enumerate(zeilen):
+        try: roh=text.encode("cp1252")
+        except UnicodeEncodeError: raise ValueError(f"„{text}“ enthält Zeichen, die sich nicht drucken lassen")
+        if any(b<32 for b in roh): raise ValueError("Steuerzeichen sind nicht erlaubt")
+        breite=sum(HELVETICA_BREITEN[b-32] for b in roh)/1000
+        groesse=min(ETIKETT_PT, ETIKETT_TEXT_MM*pt/breite) if breite else ETIKETT_PT
+        inhalt.append(f"/F1 {groesse:.2f} Tf")
+        for reihe in range(ETIKETT_REIHEN):
+            y=(297-ETIKETT_OBEN_MM-reihe*ETIKETT_HOCH_MM-n*ETIKETT_ZEILE_MM)*pt
+            for spalte in range(ETIKETT_SPALTEN):
+                x=(ETIKETT_MITTE_MM+spalte*ETIKETT_BREIT_MM)*pt-breite*groesse/2
+                inhalt.append(f"1 0 0 1 {x:.2f} {y:.2f} Tm <{roh.hex()}> Tj")
+    inhalt.append("ET")
+    strom="\n".join(inhalt).encode()
+    objekte=[
+        b"<</Type/Catalog/Pages 2 0 R/ViewerPreferences<</PrintScaling/None>>>>",
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595.28 841.89]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>",
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>",
+        b"<</Length %d>>\nstream\n%s\nendstream" % (len(strom),strom)]
+    pdf=b"%PDF-1.4\n"; stellen=[]
+    for nr,o in enumerate(objekte,1):
+        stellen.append(len(pdf)); pdf+=b"%d 0 obj\n%s\nendobj\n" % (nr,o)
+    xref=len(pdf)
+    pdf+=b"xref\n0 6\n0000000000 65535 f \n"+b"".join(b"%010d 00000 n \n" % s for s in stellen)
+    return pdf+b"trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%EOF\n" % xref
+
 # Honigabfueller (HaniMandl, seit v2.9.67). Er meldet sich nicht mit dem
 # Zugangs-Passwort an, sondern mit einem eigenen Schluessel im Header
 # X-Abfueller-Key. Damit kann er nur die offenen Eimer lesen und gefuellte
@@ -1378,6 +1430,17 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/honey_fillings":
                 return self._json(rows(con,"SELECT * FROM honey_fillings WHERE lot=? ORDER BY date,createdAt,nr",
                                        ((q.get("lot") or [""])[0],)))
+            if path=="/api/etiketten.pdf":
+                zeilen=[(q.get(k) or [""])[0].strip() for k in ("z1","z2","z3")]
+                if not all(zeilen) or max(map(len,zeilen))>60: return self._err(400,"Sorte, Ort und MHD angeben")
+                try: pdf=etiketten_pdf(zeilen)
+                except ValueError as e: return self._err(400,str(e))
+                self.send_response(200)
+                self.send_header("Content-Type","application/pdf")
+                self.send_header("Content-Disposition",'inline; filename="Etiketten.pdf"')
+                self.send_header("Content-Length",str(len(pdf)))
+                self.end_headers(); self.wfile.write(pdf)
+                return
             if path=="/api/abfueller_status":
                 key=con.execute("SELECT value FROM settings WHERE key='abfuellerKey'").fetchone()
                 return self._json({"eingerichtet":bool(key and key["value"]),**_abfueller_zuletzt})
