@@ -4,7 +4,7 @@ BeeTown – kleiner Server (nur Python-Standardbibliothek).
 """
 
 import os, re, json, sqlite3, secrets, mimetypes, hashlib, hmac, html, time, http.cookies, gzip
-import shutil, sys, tempfile, threading, traceback, zipfile
+import shutil, socket, sys, tempfile, threading, traceback, unicodedata, zipfile
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -515,6 +515,15 @@ SCHEMA = {
                     Sp("total", "REAL", "0", "float", 0), Sp("notes"), Sp("createdAt"), Sp("updatedAt")],
     "honey_costs": [Sp("id"), Sp("date"), Sp("description"), Sp("supplier"),
                     Sp("amount", "REAL", "0", "float", 0), Sp("notes"), Sp("createdAt"), Sp("updatedAt")],
+    # Abfuellung (seit v2.9.67): ein Los = ein Eimer-Aufkleber, dazu jedes gefuellte Glas
+    "honey_lots": [
+        Sp("id"), Sp("lot"), Sp("honeyType"), Sp("date"), Sp("amountKg", "REAL", "0", "float", 0),
+        _int("buckets", 1), Sp("notes"), Sp("status", sql_default="'active'", std="active"), Sp("createdAt"),
+    ],
+    "honey_fillings": [
+        Sp("id"), Sp("lot"), Sp("honeyType"), Sp("date"), _int("nr"), _int("targetG"), _int("weightG"),
+        Sp("glass"), _int("durationS"), Sp("notes"), Sp("createdAt"),
+    ],
 }
 
 # Spalten, die PUT nie anfasst (zusaetzlich zu id und Altspalten)
@@ -525,7 +534,7 @@ PUT_OHNE = {
 }
 PUT_OHNE_STANDARD = {"createdAt"}
 # Tabellen, bei denen PUT nur mitgeschickte Felder aendert (sonst: fehlend = Standardwert)
-PUT_TEILWEISE = {"colonies", "entries", "honey_stir_entries"}
+PUT_TEILWEISE = {"colonies", "entries", "honey_stir_entries", "honey_lots", "honey_fillings"}
 # Tabellen ohne PUT-Endpunkt
 PUT_GESPERRT = {"sirup_calc"}
 # Neuanlage nur, wenn es den Datensatz gibt, zu dem sie gehoert - sonst meldet die App
@@ -536,7 +545,54 @@ GEHOERT_ZU = {"entries": ("colonyId", "colonies", "Das Volk"),
 NICHT_GEFUNDEN = "Nicht gespeichert: Der Datensatz existiert nicht mehr (inzwischen gelöscht?)"
 # Bei diesen Tabellen setzt der Server createdAt bei der Neuanlage selbst
 POST_CREATED_JETZT = {"scales", "trachten", "honey_harvests", "honey_stir_batches",
-                      "honey_stir_entries", "honey_products", "honey_sales", "honey_costs"}
+                      "honey_stir_entries", "honey_products", "honey_sales", "honey_costs",
+                      "honey_lots", "honey_fillings"}
+
+
+# ---------------------------------------------------------------------------
+# Honigabfueller (HaniMandl, seit v2.9.67). Er meldet sich nicht mit dem
+# Zugangs-Passwort an, sondern mit einem eigenen Schluessel im Header
+# X-Abfueller-Key. Damit kann er nur die offenen Eimer lesen und gefuellte
+# Glaeser melden. Gespeichert ist nur der Hash (Einstellung abfuellerKey).
+# ---------------------------------------------------------------------------
+ABFUELLER_MAX_BYTES = 4096
+ABFUELLER_MAX_LOSE = 20                 # so viele Eimer merkt sich das Geraet
+LOS_MAX_BYTES, SORTE_MAX_BYTES = 23, 31  # Feldgroessen im Geraet
+# Dieselben Zeichen laesst das Geraet zu (text_saeubern in protokoll.h). Was es
+# veraendern wuerde, kaeme als anderes Los zurueck.
+LOS_TEXT_RE = re.compile(r"^[0-9A-Za-z\u00c0-\u00ff][0-9A-Za-z\u00c0-\u00ff .\-_/()+,:]*$")
+_abfueller_zuletzt = {"zeit": "", "version": ""}
+_abfueller_lock = threading.Lock()
+
+
+def los_text(wert, max_bytes, was):
+    text = unicodedata.normalize("NFC", str(wert or "")).strip()
+    if text and not LOS_TEXT_RE.match(text):
+        raise ValueError(f"{was}: nur Buchstaben, Ziffern und . - _ / ( ) + , : erlaubt")
+    if len(text.encode()) > max_bytes:
+        raise ValueError(f"{was} ist zu lang (höchstens {max_bytes} Zeichen, Umlaute zählen doppelt)")
+    return text
+
+
+def abfueller_schluessel_ok(con, schluessel):
+    row = con.execute("SELECT value FROM settings WHERE key='abfuellerKey'").fetchone()
+    if not row or not row["value"] or not schluessel: return False
+    return hmac.compare_digest(hashlib.sha256(schluessel.encode()).hexdigest(), row["value"])
+
+
+def eigene_adresse():
+    """IP dieses Rechners im Heimnetz. Der Abfueller kann weder .local-Namen noch https."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))   # sendet nichts, waehlt nur die ausgehende Schnittstelle
+            return s.getsockname()[0]
+    except OSError:
+        return ""
+
+
+def _ganzzahl(v):
+    try: return int(v)
+    except (TypeError, ValueError, OverflowError): return 0
 
 
 def _umwandeln(sp, v, streng):
@@ -619,6 +675,7 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_col_apiary ON colonies(apiaryId);
         CREATE INDEX IF NOT EXISTS idx_ent_colony ON entries(colonyId);
         CREATE INDEX IF NOT EXISTS idx_stirentry_batch ON honey_stir_entries(batchId);
+        CREATE INDEX IF NOT EXISTS idx_filling_lot ON honey_fillings(lot);
     """)
     # Bestehende Zeilen ohne updatedAt (vor Einfuehrung dieser Spalte) auf ihr createdAt setzen,
     # damit die "Geaendert"-Spalte nicht leer bleibt.
@@ -1012,6 +1069,7 @@ class Handler(BaseHTTPRequestHandler):
         # Cookie aktualisieren kann (ein Service-Worker-Skript darf nicht auf
         # /login umgeleitet werden, sonst schlaegt jedes SW-Update fehl).
         if p in ("/sw.js","/manifest.json","/icon-192.png","/icon-512.png"): return self.serve_static(p)
+        if p.startswith("/api/abfueller/"): return self._api(self.abfueller, p)
         zugang=self._zugang_pruefen()
         if p=="/einrichten":
             if zugang_eingerichtet(): return self._redirect("/")
@@ -1038,6 +1096,7 @@ class Handler(BaseHTTPRequestHandler):
         if p=="/einrichten": return self._post_einrichten()
         if p=="/login": return self._post_login()
         if p=="/zuruecksetzen": return self._post_zuruecksetzen()
+        if p.startswith("/api/abfueller/"): return self._api(self.abfueller, p)
         zugang=self._zugang_pruefen()
         if zugang is None: return self._redirect("/einrichten")
         if zugang is False: return self._ablehnen(403,"Nicht angemeldet")
@@ -1055,6 +1114,68 @@ class Handler(BaseHTTPRequestHandler):
         if zugang is not True: return self._ablehnen(403,"Nicht angemeldet")
         if self.path.startswith("/api/"): return self._api(self.api_delete, self.path)
         self._err(404,"Not found")
+
+    def abfueller(self, path):
+        """Schnittstelle fuer den Honigabfueller, eigener Schluessel statt Login."""
+        if self.command=="POST" and int(self.headers.get("Content-Length",0) or 0)>ABFUELLER_MAX_BYTES:
+            return self._ablehnen(413,"Zu groß")
+        con=db()
+        try:
+            if not abfueller_schluessel_ok(con, self.headers.get("X-Abfueller-Key") or ""):
+                return self._ablehnen(403,"Schlüssel ungültig")
+            _abfueller_zuletzt.update(zeit=now_iso(), version=(self.headers.get("X-Abfueller-Version") or "")[:20])
+            if self.command=="GET" and path=="/api/abfueller/eimer":
+                # Eine Zeile je Los: Losnummer <Tab> Sorte. Einfach zu lesen fuer den ESP32.
+                zeilen=[f"{r['lot']}\t{r['honeyType'] or ''}\n" for r in con.execute(
+                    "SELECT lot,honeyType FROM honey_lots WHERE status='active' AND lot<>'' "
+                    "ORDER BY date DESC,createdAt DESC LIMIT ?",(ABFUELLER_MAX_LOSE,))]
+                return self._bytes("".join(zeilen).encode(),"text/plain; charset=utf-8")
+            if self.command=="POST" and path=="/api/abfueller/glas":
+                with _abfueller_lock: self._glas_speichern(con, self._rjson())
+                return self._json({"ok":True})
+            self._ablehnen(404,"Not found")
+        finally: con.close()
+
+    def _glas_speichern(self, con, g):
+        """Ein Glas vom Abfueller. Kennung = Einschaltvorgang + laufende Nummer, damit ein
+        doppelt gesendetes Glas (Antwort verloren) nur einmal zaehlt. Unbrauchbare Einzelwerte
+        werden zu 0 oder leer: Ein abgelehntes Glas wuerde alle weiteren blockieren."""
+        start,nr=_ganzzahl(g.get("start")),_ganzzahl(g.get("nr"))
+        rid=f"g{start:x}-{nr}"
+        if con.execute("SELECT 1 FROM honey_fillings WHERE id=?",(rid,)).fetchone(): return
+        def text(k,laenge):
+            try: return los_text(g.get(k),laenge,k)
+            except ValueError: return ""
+        lot,sorte=text("los",LOS_MAX_BYTES),text("sorte",SORTE_MAX_BYTES)
+        zeit=str(g.get("zeit") or "")
+        if not re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?$",zeit): zeit=""
+        # Nachgefuelltes Glas: das alte Gewicht faellt weg, eine Umbuchung bleibt erhalten
+        ersetzt=_ganzzahl(g.get("ersetzt"))
+        if ersetzt:
+            alt=con.execute("SELECT lot,honeyType FROM honey_fillings WHERE id=?",(f"g{start:x}-{ersetzt}",)).fetchone()
+            if alt:
+                lot,sorte=alt["lot"],alt["honeyType"]
+                con.execute("DELETE FROM honey_fillings WHERE id=?",(f"g{start:x}-{ersetzt}",))
+        jetzt=now_iso()
+        if not con.execute("SELECT 1 FROM honey_lots WHERE lot=?",(lot,)).fetchone():
+            # am Geraet von Hand eingetippt: Los anlegen, damit kein Glas unsichtbar bleibt
+            zeile_einfuegen(con,"honey_lots",{"id":new_id(),"lot":lot,"honeyType":sorte,"date":zeit[:10],
+                "amountKg":0,"buckets":1,"notes":"","status":"active","createdAt":jetzt})
+        zeile_einfuegen(con,"honey_fillings",{"id":rid,"lot":lot,"honeyType":sorte,"date":zeit,"nr":nr,
+            "targetG":_ganzzahl(g.get("soll")),"weightG":_ganzzahl(g.get("ist")),"glass":str(g.get("glas") or "")[:20],
+            "durationS":_ganzzahl(g.get("dauer")),
+            "notes":"vor dem Nachtropfen weggenommen" if g.get("vorzeitig") else "","createdAt":jetzt})
+        con.commit()
+
+    def _los_pruefen(self, con, werte, rid=None):
+        """Losnummer und Sorte saeubern. Fehlertext, wenn es die Losnummer schon gibt."""
+        if "honeyType" in werte: werte["honeyType"]=los_text(werte["honeyType"],SORTE_MAX_BYTES,"Sorte")
+        if "lot" not in werte: return None
+        werte["lot"]=los_text(werte["lot"],LOS_MAX_BYTES,"Losnummer")
+        if not werte["lot"]: return "Bitte eine Losnummer eintragen"
+        if con.execute("SELECT 1 FROM honey_lots WHERE lot=? AND id<>?",(werte["lot"],rid or "")).fetchone():
+            return f"Die Losnummer „{werte['lot']}“ gibt es schon"
+        return None
 
     def serve_static(self, path):
         if path in ("/",""): path="/index.html"
@@ -1243,6 +1364,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json([parse_sale(r) for r in rs])
             if path=="/api/honey_costs":
                 return self._json(rows(con,"SELECT * FROM honey_costs ORDER BY date DESC, createdAt DESC"))
+            if path=="/api/honey_lots":
+                return self._json(rows(con,"""
+                    SELECT l.*,COUNT(f.id) AS glasses,COALESCE(SUM(f.weightG),0) AS filledG,
+                           MIN(NULLIF(f.date,'')) AS firstFill,MAX(NULLIF(f.date,'')) AS lastFill
+                    FROM honey_lots l LEFT JOIN honey_fillings f ON f.lot=l.lot
+                    GROUP BY l.id ORDER BY l.date DESC,l.createdAt DESC"""))
+            if path=="/api/honey_fillings":
+                return self._json(rows(con,"SELECT * FROM honey_fillings WHERE lot=? ORDER BY date,createdAt,nr",
+                                       ((q.get("lot") or [""])[0],)))
+            if path=="/api/abfueller_status":
+                key=con.execute("SELECT value FROM settings WHERE key='abfuellerKey'").fetchone()
+                return self._json({"eingerichtet":bool(key and key["value"]),**_abfueller_zuletzt})
             if path=="/api/backup": return self.api_backup(con,(q.get("format") or [""])[0])
             m=re.match(r"^/api/photos/([^/]+)$",path)
             if m:
@@ -1270,6 +1403,18 @@ class Handler(BaseHTTPRequestHandler):
                 con2.commit()
             finally: con2.close()
             return self._json({"ok":True})
+        if path=="/api/abfueller_schluessel":
+            # Neuer Schluessel, der alte gilt sofort nicht mehr. Im Klartext gibt es ihn nur in dieser Antwort.
+            schluessel=secrets.token_hex(16)
+            con=db()
+            try:
+                con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('abfuellerKey',?)",
+                            (hashlib.sha256(schluessel.encode()).hexdigest(),))
+                con.commit()
+            finally: con.close()
+            _abfueller_zuletzt.update(zeit="",version="")
+            ip=eigene_adresse() or "IP-DES-SERVERS"
+            return self._json({"adresse":f"http://{ip}:{PORT}/api/abfueller#{schluessel}"})
         m=re.match(r"^/api/([a-z_]+)$",path)
         if m and m.group(1) in SCHEMA:
             return self._post_zeile(m.group(1), self._rjson())
@@ -1377,6 +1522,15 @@ class Handler(BaseHTTPRequestHandler):
                 con.commit()
                 return self._json({"ok":True})
 
+            if path=="/api/honey_fillings/umbuchen":
+                # Falscher Eimer am Geraet gewaehlt: Glaeser einem anderen Los zuordnen
+                ziel=con.execute("SELECT lot,honeyType FROM honey_lots WHERE id=?",(str(body.get("lotId")),)).fetchone()
+                if not ziel: return self._err(404,NICHT_GEFUNDEN)
+                for gid in body.get("ids",[]):
+                    con.execute("UPDATE honey_fillings SET lot=?,honeyType=? WHERE id=?",
+                                (ziel["lot"],ziel["honeyType"],str(gid)))
+                con.commit(); return self._json({"ok":True})
+
             if path=="/api/colonies/reorder":
                 for i,cid in enumerate(body.get("order",[])):
                     if ID_RE.match(str(cid)):
@@ -1398,11 +1552,17 @@ class Handler(BaseHTTPRequestHandler):
             if rid is not None and not (isinstance(rid,str) and ID_RE.match(rid)):
                 return self._err(400,"Bad id")
             if rid and con.execute(f"SELECT 1 FROM {tabelle} WHERE id=?",(rid,)).fetchone():
+                if tabelle=="honey_lots":
+                    falsch=self._los_pruefen(con,werte_aus_body(tabelle,body,"put"),rid)
+                    if falsch: return self._err(400,falsch)
                 if tabelle not in PUT_GESPERRT: self._aendern(con,tabelle,rid,body)
                 return self._json({"id":rid})
             werte=werte_aus_body(tabelle, body, "post")
             fehlt=self._bezug_fehlt(con,tabelle,werte)
             if fehlt: return self._err(404,fehlt)
+            if tabelle=="honey_lots":
+                falsch=self._los_pruefen(con,werte)
+                if falsch: return self._err(400,falsch)
             rid=rid or new_id(); werte["id"]=rid
             jetzt=now_iso()
             if tabelle in POST_CREATED_JETZT: werte["createdAt"]=jetzt
@@ -1445,6 +1605,9 @@ class Handler(BaseHTTPRequestHandler):
             if tabelle=="colonies":
                 fehlt=self._bezug_fehlt(con,tabelle,{k:v for k,v in body.items() if k=="apiaryId"})
                 if fehlt: return self._err(404,fehlt)
+            if tabelle=="honey_lots":
+                falsch=self._los_pruefen(con,werte_aus_body(tabelle,body,"put"),rid)
+                if falsch: return self._err(400,falsch)
             if not self._aendern(con,tabelle,rid,body): return self._err(404,NICHT_GEFUNDEN)
             self._json({"ok":True})
         finally: con.close()
@@ -1479,6 +1642,11 @@ class Handler(BaseHTTPRequestHandler):
             werte["updatedAt"]=now_iso()
         elif tabelle=="honey_products" and "sortOrder" not in body:
             del werte["sortOrder"]  # zweiter Versuch einer Neuanlage: Platz in der Liste behalten
+        elif tabelle=="honey_lots":
+            self._los_pruefen(con,werte,rid)      # saeubert die Texte, Fehler sind oben schon abgefangen
+            alt=con.execute("SELECT lot,honeyType FROM honey_lots WHERE id=?",(rid,)).fetchone()
+            con.execute("UPDATE honey_fillings SET lot=?,honeyType=? WHERE lot=?",
+                        (werte.get("lot",alt["lot"]),werte.get("honeyType",alt["honeyType"]),alt["lot"]))
         elif tabelle=="apiaries":
             # Erinnerungen und Ernten speichern den Namen mit und gruppieren danach
             for t in ("reminders","honey_harvests"):
@@ -1499,7 +1667,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok":True})
         con=db()
         try:
-            m=re.match(r"^/api/(apiaries|colonies|entries|scales|trachten|reminders|honey_harvests|sirup_calc|honey_stir_batches|honey_stir_entries|honey_products|honey_sales|honey_costs)/([^/]+)$",path)
+            m=re.match(r"^/api/(apiaries|colonies|entries|scales|trachten|reminders|honey_harvests|sirup_calc|honey_stir_batches|honey_stir_entries|honey_products|honey_sales|honey_costs|honey_lots|honey_fillings)/([^/]+)$",path)
             if not m: return self._err(404,"Not found")
             kind,rid=m.group(1),m.group(2)
             if not ID_RE.match(rid): return self._err(400,"Bad id")
@@ -1541,6 +1709,11 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("DELETE FROM honey_sales WHERE id=?",(rid,))
             elif kind=="honey_costs":
                 con.execute("DELETE FROM honey_costs WHERE id=?",(rid,))
+            elif kind=="honey_lots":
+                con.execute("DELETE FROM honey_fillings WHERE lot IN (SELECT lot FROM honey_lots WHERE id=?)",(rid,))
+                con.execute("DELETE FROM honey_lots WHERE id=?",(rid,))
+            elif kind=="honey_fillings":
+                con.execute("DELETE FROM honey_fillings WHERE id=?",(rid,))
             con.commit(); self._json({"ok":True})
         finally: con.close()
 
@@ -1642,6 +1815,8 @@ class Handler(BaseHTTPRequestHandler):
              "honey_products":[parse_product(r) for r in con.execute("SELECT * FROM honey_products").fetchall()],
              "honey_sales":[parse_sale(r) for r in con.execute("SELECT * FROM honey_sales").fetchall()],
              "honey_costs":rows(con,"SELECT * FROM honey_costs"),
+             "honey_lots":rows(con,"SELECT * FROM honey_lots"),
+             "honey_fillings":rows(con,"SELECT * FROM honey_fillings"),
              "settings":rows(con,"SELECT * FROM settings")}
 
     def api_restore(self, con, body):
@@ -1650,6 +1825,8 @@ class Handler(BaseHTTPRequestHandler):
         # nicht zu den Daten: ein Backup, in dem er aus war, darf den Schutz
         # beim Einspielen nicht still abschalten (seit v2.9.61).
         zugang_aus=con.execute("SELECT value FROM settings WHERE key='zugangDeaktiviert'").fetchone()
+        # Ein verbundener Honigabfueller bleibt verbunden, sonst nimmt BeeTown seine Glaeser nicht mehr an
+        abfueller=con.execute("SELECT value FROM settings WHERE key='abfuellerKey'").fetchone()
         for t in list(SCHEMA)+["settings"]: con.execute(f"DELETE FROM {t}")
         if zugang_aus:
             con.execute("INSERT INTO settings(key,value) VALUES('zugangDeaktiviert',?)",(zugang_aus["value"],))
@@ -1671,6 +1848,8 @@ class Handler(BaseHTTPRequestHandler):
             if s.get("key")=="zugangDeaktiviert": continue
             con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
                 (s.get("key",""),s.get("value","")))
+        if abfueller:
+            con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('abfuellerKey',?)",(abfueller["value"],))
         con.commit(); self._json({"ok":True})
 
     def log_message(self, fmt, *args): pass

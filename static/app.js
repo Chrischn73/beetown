@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.66';
+const APP_VERSION = 'v2.9.67';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -95,6 +95,7 @@ const HOME_BTN_CONFIG = [
   {key:'all',         label:'Völker'},
   {key:'honey',       label:'Ernte'},
   {key:'honeystir',   label:'Rühren'},
+  {key:'abfuellung',  label:'Abfüllung'},
   {key:'verkauf',     label:'Finanzen'},
   {key:'fuetterung',  label:'Fütterung'},
   {key:'lastentries', label:'Verlauf'},
@@ -134,7 +135,7 @@ const HOME_BTN_BAR_LABEL = { varroacount:'Varroa', requeue:'Umweiseln' };
 /* Emoji/Bild-Icons der Kacheln (oben und im "Mehr"-Menue) */
 const HOME_BTN_ICON = {
   all:'🐝', honey:'🍯', honeystir:'<img src="./icons/ruehren.svg" alt="" style="width:22px;height:22px;object-fit:contain">',
-  verkauf:'💰', fuetterung:'🍬', lastentries:'🕒',
+  abfuellung:'🫙', verkauf:'💰', fuetterung:'🍬', lastentries:'🕒',
   varroacount:'<img src="./icons/varroa.png" alt="" style="width:22px;height:22px;object-fit:contain">',
   archive:'📦', requeue:'⚠', settings:'⚙︎', hilfe:'❓'
 };
@@ -144,6 +145,7 @@ const BAR_ICONS = {
   all:'<ellipse cx="12" cy="13.5" rx="3.2" ry="4.5"/><path d="M8.9 12.5h6.2M8.9 15h6.2"/><path d="M10.2 9.4C8.6 7 5.6 6.8 5 8.4s1.6 3.2 4.3 2.7M13.8 9.4c1.6-2.4 4.6-2.6 5.2-1s-1.6 3.2-4.3 2.7"/><path d="M11 5.5l-.8-1.8M13 5.5l.8-1.8"/>',
   honey:'<path d="M7 3.5h10M8.2 3.5v2.3C6 6.8 5 8.4 5 11v7a2.5 2.5 0 002.5 2.5h9A2.5 2.5 0 0019 18v-7c0-2.6-1-4.2-3.2-5.2V3.5"/><path d="M5 12h14"/><path d="M10 15.5c.8.8 3.2.8 4 0"/>',
   honeystir:'<path d="M3.5 20.5l7-7"/><path d="M11.6 7.4a4.2 4.2 0 015.9 0 4.2 4.2 0 010 5.9l-1.8 1.8a4.2 4.2 0 01-5.9 0 4.2 4.2 0 010-5.9z"/><path d="M11 10.3l3.7 3.7M13 8.4l3.6 3.6"/>',
+  abfuellung:'<path d="M9 3h6v3.5H9z"/><path d="M12 6.5v3.2"/><path d="M7 12.5h10M8 12.5v1.3c-1 .7-1.5 1.5-1.5 2.7v2A2 2 0 008.5 20.5h7a2 2 0 002-2v-2c0-1.2-.5-2-1.5-2.7v-1.3"/>',
   verkauf:'<ellipse cx="9" cy="6.5" rx="5" ry="2.5"/><path d="M4 6.5v4c0 1.4 2.2 2.5 5 2.5s5-1.1 5-2.5v-4"/><path d="M4 10.5v4c0 1.4 2.2 2.5 5 2.5"/><ellipse cx="15" cy="13.5" rx="5" ry="2.5"/><path d="M10 13.5v4c0 1.4 2.2 2.5 5 2.5s5-1.1 5-2.5v-4"/>',
   fuetterung:'<path d="M12 3.2c3.2 4.1 6 7.3 6 11a6 6 0 01-12 0c0-3.7 2.8-6.9 6-11z"/><path d="M9.3 14.6a2.8 2.8 0 002.7 2.6"/>',
   lastentries:'<path d="M4.5 12a7.5 7.5 0 107.5-7.5 7.6 7.6 0 00-6 3"/><path d="M5.5 3.8v3.9h3.9"/><path d="M12 8v4.3l2.8 1.7"/>',
@@ -1579,7 +1581,7 @@ function go(view, params={}) {
 /* ---------- Untere Navigationsleiste ---------- */
 /* Zusaetzliche Ansichten, in denen ein Leisten-Button als "aktiv" gilt */
 const BAR_ACTIVE_EXTRA = {
-  varroacount:['varroahistory'], honeystir:['honeystirbatch'],
+  varroacount:['varroahistory'], honeystir:['honeystirbatch'], abfuellung:['abfuelllos'],
   fuetterung:['sirupcalc','fuetterungsvorschlag']
 };
 function homeBtnLabel(key) {
@@ -1685,6 +1687,8 @@ async function render() {
     if(nav.view==='fuetterungsvorschlag') return await renderFuetterungsvorschlag();
     if(nav.view==='honeystir') return await renderHoneyStir();
     if(nav.view==='honeystirbatch') return await renderHoneyStirBatch();
+    if(nav.view==='abfuellung') return await renderAbfuellung();
+    if(nav.view==='abfuelllos') return await renderAbfuellLos();
     if(nav.view==='verkauf') return await renderVerkauf();
     if(nav.view==='requeue') return await renderRequeue();
   } catch(e) {
@@ -1698,7 +1702,8 @@ backBtn.addEventListener('click',()=>{
   if(nav.from){ go(nav.from, nav.fromParams||{}); return; }
   if(nav.view==='colony'){ go('colonies',{apiaryId:nav.apiaryId,restoreScrollY:nav.backScrollY}); return; }
   if(nav.view==='honeystirbatch'){ go('honeystir'); return; }
-  if(['colonies','settings','archive','all','honey','honeystir','verkauf','fuetterung','gewicht','lastentries','varroacount','varroahistory','sirupcalc','fuetterungsvorschlag','requeue'].includes(nav.view)) go('apiaries');
+  if(nav.view==='abfuelllos'){ go('abfuellung'); return; }
+  if(['colonies','settings','archive','all','honey','honeystir','abfuellung','verkauf','fuetterung','gewicht','lastentries','varroacount','varroahistory','sirupcalc','fuetterungsvorschlag','requeue'].includes(nav.view)) go('apiaries');
 });
 
 /* Update-Hinweis im Header (Setup-Portal installiert - Pi ODER
@@ -1886,6 +1891,7 @@ async function renderApiaries() {
       <button class="btn btn-ghost home-btn ${homeBtnHidden('all')}" id="open-all" style="${homeBtnSizeVars('all')}${homeBtnColorStyle('all')}"><span class="home-btn-icon">🐝</span>${homeBtnLabelHTML('all','Völker')}</button>
       <button class="btn btn-ghost home-btn ${homeBtnHidden('honey')}" id="open-honey" style="${homeBtnSizeVars('honey')}${homeBtnColorStyle('honey')}"><span class="home-btn-icon">🍯</span>${homeBtnLabelHTML('honey','Ernte')}</button>
       <button class="btn btn-ghost home-btn ${homeBtnHidden('honeystir')}" id="open-honeystir" style="${homeBtnSizeVars('honeystir')}${homeBtnColorStyle('honeystir')}"><span class="home-btn-icon"><img src="./icons/ruehren.svg" alt="" style="width:22px;height:22px;object-fit:contain"></span>${homeBtnLabelHTML('honeystir','Rühren')}</button>
+      <button class="btn btn-ghost home-btn ${homeBtnHidden('abfuellung')}" id="open-abfuellung" style="${homeBtnSizeVars('abfuellung')}${homeBtnColorStyle('abfuellung')}"><span class="home-btn-icon">🫙</span>${homeBtnLabelHTML('abfuellung','Abfüllung')}</button>
       <button class="btn btn-ghost home-btn ${homeBtnHidden('verkauf')}" id="open-verkauf" style="${homeBtnSizeVars('verkauf')}${homeBtnColorStyle('verkauf')}"><span class="home-btn-icon">💰</span>${homeBtnLabelHTML('verkauf','Finanzen')}</button>
       <button class="btn btn-ghost home-btn ${homeBtnHidden('fuetterung')}" id="open-fuetterung" style="${homeBtnSizeVars('fuetterung')}${homeBtnColorStyle('fuetterung')}"><span class="home-btn-icon">🍬</span>${homeBtnLabelHTML('fuetterung','Fütterung')}</button>
       <button class="btn btn-ghost home-btn ${homeBtnHidden('lastentries')}" id="open-lastentries" title="Verlauf" style="${homeBtnSizeVars('lastentries')}${homeBtnColorStyle('lastentries')}"><span class="home-btn-icon">🕒</span>${homeBtnLabelHTML('lastentries','Verlauf')}</button>
@@ -2031,6 +2037,7 @@ async function renderApiaries() {
   $('#open-all').onclick=()=>go('all');
   $('#open-honey').onclick=()=>go('honey');
   $('#open-honeystir').onclick=()=>go('honeystir');
+  $('#open-abfuellung').onclick=()=>go('abfuellung');
   $('#open-verkauf').onclick=()=>go('verkauf');
   $('#open-fuetterung').onclick=()=>go('fuetterung');
   $('#open-lastentries').onclick=()=>go('lastentries');
@@ -3822,6 +3829,350 @@ async function renderHoney() {
       if (h) harvestModal('Ernte bearbeiten', h);
     };
   });
+}
+
+/* ---------- Abfüllung: Eimer (Lose) und gefüllte Gläser (seit v2.9.67) ----------
+   Die Gläser meldet der Honigabfüller (HaniMandl) selbst, siehe Handler.abfueller() in
+   server.py. Ein Los = ein Eimer-Aufkleber; mehrere Eimer mit gleichem Aufkleber sind ein Los. */
+const HONIGSORTEN_STANDARD = [
+  {name:'Sommertracht', kuerzel:'ST'}, {name:'Sommertracht Flüssig', kuerzel:'STF'},
+  {name:'Frühtracht', kuerzel:'FT'}, {name:'Raps', kuerzel:'RA'},
+];
+function honigSorten(settings) {
+  try {
+    const l = JSON.parse(settings.honigSorten);
+    if (Array.isArray(l)) return l.filter(s => s && s.name);
+  } catch(_) {}
+  return HONIGSORTEN_STANDARD.map(s => ({...s}));
+}
+/* Immer frisch lesen und ganz schreiben, sonst löscht ein zweites Handy die Sorte des ersten */
+async function honigSortenAendern(fn) {
+  const liste = fn(honigSorten(await apiGet('./api/settings')));
+  await api('POST', './api/settings', {honigSorten: JSON.stringify(liste)});
+  return liste;
+}
+/* Losnummer wie auf dem Eimer-Aufkleber: "ST 12.06.2025" */
+function losVorschlag(kuerzel, datum) {
+  const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(datum || '');
+  return [kuerzel, m ? `${m[3]}.${m[2]}.${m[1]}` : ''].filter(Boolean).join(' ');
+}
+const losName = (l) => l.lot || '(ohne Losnummer)';
+const kgText = (gramm) => fmtKg((gramm || 0) / 1000) + ' kg';
+/* fmtNum rundet auf eine Stelle, aus 12,55 kg würde beim Bearbeiten 12,6 */
+const kgZahl = (n) => String(Math.round(n * 1000) / 1000).replace('.', ',');
+const glaeserText = (n) => n + (n === 1 ? ' Glas' : ' Gläser');
+/* Kennzahlen je Glasgröße (Soll-Gewicht), größte zuerst */
+function abfuellSummen(glaeser) {
+  const je = {};
+  glaeser.forEach(g => (je[g.targetG || 0] = je[g.targetG || 0] || []).push(g));
+  return Object.keys(je).map(Number).sort((a, b) => b - a).map(soll => {
+    const l = je[soll], w = l.map(g => g.weightG || 0), summe = w.reduce((a, b) => a + b, 0);
+    const zeiten = l.map(g => g.durationS || 0).filter(d => d > 0);
+    return {soll, anzahl: l.length, summe, schnitt: summe / l.length, min: Math.min(...w), max: Math.max(...w),
+      unter: w.filter(x => x < soll).length,
+      dauer: zeiten.length ? zeiten.reduce((a, b) => a + b, 0) / zeiten.length : 0};
+  });
+}
+/* Gläser nach Abfülltag, neuester zuerst; Gläser ohne Uhrzeit unter '' ganz oben */
+function abfuellTage(glaeser) {
+  const je = {};
+  glaeser.forEach(g => { const t = (g.date || '').slice(0, 10); (je[t] = je[t] || []).push(g); });
+  return Object.keys(je).sort((a, b) => !a ? -1 : !b ? 1 : b.localeCompare(a)).map(tag => ({tag, glaeser: je[tag]}));
+}
+
+function sorteForm(existing, onSaved) {
+  openModal(existing ? 'Honigsorte bearbeiten' : 'Neue Honigsorte', `
+    <label class="lbl">Name</label>
+    <input class="inp" name="name" type="text" maxlength="31" value="${esc(existing?.name||'')}" placeholder="z. B. Waldhonig">
+    <label class="lbl">Kürzel für die Losnummer</label>
+    <input class="inp" name="kuerzel" type="text" maxlength="8" value="${esc(existing?.kuerzel||'')}" placeholder="z. B. WH">`,
+    async (data, close) => {
+      const neu = {name: data.name.trim(), kuerzel: data.kuerzel.trim()};
+      if (!neu.name) return alert('Bitte einen Namen eingeben.');
+      let doppelt = false;
+      await honigSortenAendern(l => {
+        doppelt = l.some(s => s.name === neu.name && s.name !== existing?.name);
+        if (doppelt) return l;
+        const i = existing ? l.findIndex(s => s.name === existing.name) : -1;
+        if (i >= 0) l[i] = neu; else l.push(neu);
+        return l;
+      });
+      if (doppelt) return alert('Diese Sorte gibt es schon.');
+      close();
+      onSaved(neu);
+    },
+    existing ? async (close) => {
+      if (!confirm('Diese Sorte aus der Auswahl löschen? Vorhandene Eimer und Gläser behalten sie.')) return;
+      await honigSortenAendern(l => l.filter(s => s.name !== existing.name));
+      close();
+      onSaved(null);
+    } : null);
+}
+
+function losForm(existing, settings, onSaved, onDeleted) {
+  let sorten = honigSorten(settings);
+  const optionen = (gewaehlt) => {
+    const namen = sorten.map(s => s.name);
+    if (gewaehlt && !namen.includes(gewaehlt)) namen.push(gewaehlt);
+    return (existing && !gewaehlt ? '<option value="" selected>– keine Angabe –</option>' : '')
+      + namen.map(n => `<option value="${esc(n)}" ${n===gewaehlt?'selected':''}>${esc(n)}</option>`).join('');
+  };
+  const back = openModal(existing ? 'Eimer bearbeiten' : 'Eimer anlegen', `
+    <label class="lbl">Honigsorte</label>
+    <select class="inp" name="honeyType">${optionen(existing ? existing.honeyType : sorten[0]?.name)}</select>
+    <button type="button" class="btn btn-ghost btn-sm" id="los-neue-sorte" style="margin-top:.4rem">+ Neue Sorte</button>
+    <label class="lbl">Datum auf dem Eimer</label>
+    <input class="inp" name="date" type="date" value="${esc(existing ? existing.date : todayInput())}">
+    <label class="lbl">Losnummer (Aufkleber)</label>
+    <input class="inp" name="lot" type="text" maxlength="23" autocomplete="off" value="${esc(existing?.lot||'')}">
+    <label class="lbl">Honig insgesamt (kg)</label>
+    <input class="inp" name="amountKg" type="text" inputmode="decimal" placeholder="z. B. 25" value="${existing?.amountKg ? esc(kgZahl(existing.amountKg)) : ''}">
+    <label class="lbl">Anzahl Eimer mit diesem Aufkleber</label>
+    <input class="inp" name="buckets" type="number" min="1" step="1" value="${existing?.buckets||1}">
+    <label class="lbl">Notizen (optional)</label>
+    <textarea class="inp" name="notes" rows="2">${esc(existing?.notes||'')}</textarea>
+    ${existing ? `<label class="check-item" style="margin-top:.8rem"><input type="checkbox" id="los-fertig" ${existing.status==='done'?'checked':''}><span>Leer / abgeschlossen (nicht mehr am Abfüller anzeigen)</span></label>` : ''}`,
+    async (data, close, neu) => {
+      const menge = data.amountKg.trim() ? parseDecimal(data.amountKg) : 0;
+      if (!(menge >= 0)) return alert('Bitte die Menge als Zahl eingeben.');
+      const werte = {...data, amountKg: menge, buckets: Math.max(1, parseInt(data.buckets) || 1)};
+      if (existing) await api('PUT', './api/honey_lots/' + existing.id, {...werte, status: document.getElementById('los-fertig').checked ? 'done' : 'active'});
+      else await api('POST', './api/honey_lots', {...werte, neueId: neu});
+      close();
+      onSaved();
+    },
+    existing ? async (close) => {
+      if (!confirm(`„${losName(existing)}“ ${existing.glasses ? 'mit ' + existing.glasses + (existing.glasses===1?' Glas ':' Gläsern ') : ''}endgültig löschen?`)) return;
+      await api('DELETE', './api/honey_lots/' + existing.id);
+      close();
+      onDeleted();
+    } : null);
+  const feld = (n) => back.querySelector(`[name="${n}"]`);
+  /* Vorschlag nachführen, solange die Losnummer nicht von Hand geändert wurde */
+  let vorschlag = existing ? null : '';
+  const nachfuehren = () => {
+    if (vorschlag === null || feld('lot').value !== vorschlag) return;
+    vorschlag = losVorschlag(sorten.find(s => s.name === feld('honeyType').value)?.kuerzel, feld('date').value);
+    feld('lot').value = vorschlag;
+  };
+  nachfuehren();
+  feld('honeyType').onchange = nachfuehren;
+  feld('date').onchange = nachfuehren;
+  back.querySelector('#los-neue-sorte').onclick = () => sorteForm(null, (s) => {
+    sorten = [...sorten, s];
+    feld('honeyType').innerHTML = optionen(s.name);
+    nachfuehren();
+  });
+}
+
+async function renderAbfuellung() {
+  const veraltet = ansichtBeginnt();
+  setHeader('Abfüllung', true);
+  const [lose, settings, geraet] = await Promise.all([
+    apiGet('./api/honey_lots'), apiGet('./api/settings'), apiGet('./api/abfueller_status')]);
+  if (veraltet()) return;
+  const neuZeichnen = () => { if (nav.view==='abfuellung') renderAbfuellung(); };
+  const karte = (l) => {
+    const rest = l.amountKg ? l.amountKg * 1000 - l.filledG : null;
+    return `
+      <li class="card" data-open="${esc(l.id)}">
+        <div class="card-main">
+          <div class="card-title">${esc(losName(l))}</div>
+          <div class="card-sub">${esc(l.honeyType||'ohne Sorte')}${l.buckets>1?` · ${l.buckets} Eimer`:''}${l.amountKg?` · ${esc(kgZahl(l.amountKg))} kg`:''}</div>
+          <div class="card-sub">${l.glasses ? `${glaeserText(l.glasses)} · ${kgText(l.filledG)} abgefüllt${rest!==null?` · Rest ${kgText(rest)}`:''}` : 'noch nicht abgefüllt'}</div>
+        </div>
+      </li>`;
+  };
+  const offen = lose.filter(l => l.status !== 'done'), fertig = lose.filter(l => l.status === 'done');
+  app.innerHTML = `
+    <p class="muted" style="font-size:.8rem; margin:0 0 .8rem">Eimer anlegen, am Abfüller auswählen, abfüllen.
+    Der Abfüller meldet jedes Glas mit Gewicht und Losnummer hierher.</p>
+    <div style="padding:.2rem 0 1rem">
+      <button class="btn btn-primary" id="btn-add-los">+ Eimer anlegen</button>
+    </div>
+    ${lose.length === 0 ? emptyState('Noch keine Eimer', 'Lege den ersten Eimer mit Sorte und Datum an.') : ''}
+    ${offen.length ? `<ul class="card-list">${offen.map(karte).join('')}</ul>` : ''}
+    ${fertig.length ? `<h2 class="section-h">Leer / abgeschlossen</h2><ul class="card-list">${fertig.map(karte).join('')}</ul>` : ''}
+    <details class="settings-section" style="margin-top:1.4rem">
+      <summary class="section-h">Sorten und Kürzel</summary>
+      <div class="settings-section-body">
+        <p class="muted">Das Kürzel steht vorn in der Losnummer. Zum Ändern antippen.</p>
+        <ul class="card-list">${honigSorten(settings).map((s, i) => `
+          <li class="card" data-sorte="${i}"><div class="card-main"><div class="card-title">${esc(s.name)}</div></div><div class="badge">${esc(s.kuerzel||'–')}</div></li>`).join('')}</ul>
+        <button class="btn btn-ghost btn-sm" id="btn-add-sorte" style="margin-top:.6rem">+ Neue Sorte</button>
+      </div>
+    </details>
+    <details class="settings-section">
+      <summary class="section-h">Abfüller verbinden</summary>
+      <div class="settings-section-body">
+        <p class="muted">${!geraet.eingerichtet ? 'Noch kein Abfüller verbunden.' : geraet.zeit
+          ? `Zuletzt gemeldet: ${fmtDateTime(geraet.zeit)}${geraet.version?' · '+esc(geraet.version):''}`
+          : 'Eine Adresse ist vergeben. Seit dem letzten Serverstart hat sich der Abfüller noch nicht gemeldet.'}</p>
+        <button class="btn btn-ghost btn-sm" id="btn-abf-adresse">${geraet.eingerichtet?'Neue Adresse erzeugen':'Adresse erzeugen'}</button>
+        <div id="abf-adresse"></div>
+      </div>
+    </details>`;
+
+  document.getElementById('btn-add-los').onclick = () => losForm(null, settings, neuZeichnen);
+  app.querySelectorAll('[data-open]').forEach(el => { el.onclick = () => go('abfuelllos', {losId: el.dataset.open}); });
+  document.getElementById('btn-add-sorte').onclick = () => sorteForm(null, neuZeichnen);
+  app.querySelectorAll('[data-sorte]').forEach(el => { el.onclick = () => sorteForm(honigSorten(settings)[+el.dataset.sorte], neuZeichnen); });
+  document.getElementById('btn-abf-adresse').onclick = async (ev) => {
+    if (geraet.eingerichtet && !confirm('Neue Adresse erzeugen? Die bisherige gilt dann sofort nicht mehr, der Abfüller muss die neue bekommen.')) return;
+    ev.target.disabled = true;
+    try {
+      const r = await api('POST', './api/abfueller_schluessel', {});
+      geraet.eingerichtet = true;
+      document.getElementById('abf-adresse').innerHTML = `
+        <label class="lbl" style="margin-top:.8rem">Adresse für den Abfüller</label>
+        <textarea class="inp" rows="3" readonly id="abf-adresse-text" style="word-break:break-all">${esc(r.adresse)}</textarea>
+        <button class="btn btn-ghost btn-sm" id="btn-abf-kopieren" style="margin-top:.4rem">Kopieren</button>
+        <p class="muted">Komplett in die Einstellungen des Abfüllers eintragen. Sie wird nur jetzt angezeigt und
+        gilt im Heimnetz. Wie ein Passwort behandeln.</p>`;
+      const feld = document.getElementById('abf-adresse-text');
+      document.getElementById('btn-abf-kopieren').onclick = async () => {
+        /* Zwischenablage-API gibt es nur über https, im Heimnetz läuft BeeTown über http */
+        feld.focus(); feld.select();
+        let ok = false;
+        try { await navigator.clipboard.writeText(feld.value); ok = true; } catch(_) { try { ok = document.execCommand('copy'); } catch(_){} }
+        showToast(ok ? 'Adresse kopiert' : 'Bitte von Hand markieren und kopieren', 2500);
+      };
+    } catch(err) { alert('Fehler: ' + err.message); }
+    finally { ev.target.disabled = false; }
+  };
+}
+
+async function renderAbfuellLos() {
+  const veraltet = ansichtBeginnt();
+  setHeader('Abfüllung', true);
+  const losId = nav.losId;
+  const [lose, settings] = await Promise.all([apiGet('./api/honey_lots'), apiGet('./api/settings')]);
+  if (veraltet()) return;
+  const los = lose.find(l => l.id === losId);
+  if (!los) { app.innerHTML = emptyState('Nicht gefunden', 'Diesen Eimer gibt es nicht mehr.'); return; }
+  const glaeser = await apiGet('./api/honey_fillings?lot=' + encodeURIComponent(los.lot || ''));
+  if (veraltet()) return;
+  setHeader(losName(los), true);
+  const neuZeichnen = () => { if (nav.view==='abfuelllos') renderAbfuellLos(); };
+  const tage = abfuellTage(glaeser), summen = abfuellSummen(glaeser);
+  const andere = lose.filter(l => l.id !== losId);
+  const losAuswahl = (mitLeer) => `<select class="inp" name="lotId">${mitLeer?`<option value="">${esc(losName(los))}</option>`:''}${andere.map(l =>
+    `<option value="${esc(l.id)}">${esc(losName(l))}${l.honeyType?' · '+esc(l.honeyType):''}</option>`).join('')}</select>`;
+
+  app.innerHTML = `
+    <div class="card" style="margin-bottom:1rem">
+      <div class="card-main" style="width:100%">
+        <div style="display:flex;justify-content:space-between;align-items:start;gap:.5rem">
+          <div style="font-weight:600;margin-bottom:.3rem">${esc(los.honeyType||'ohne Sorte')}${los.status==='done'?' <span class="muted" style="font-size:.75rem">· abgeschlossen</span>':''}</div>
+          <button class="btn btn-ghost btn-sm" id="btn-edit-los" style="margin:0;width:auto;padding:.3rem .6rem">✏️ Bearbeiten</button>
+        </div>
+        <div class="muted" style="font-size:.85rem">${los.date?'Eimer vom '+fmtDate(los.date):'ohne Datum'}${los.buckets>1?` · ${los.buckets} Eimer`:''}${los.amountKg?` · ${esc(kgZahl(los.amountKg))} kg`:''}</div>
+        <div style="margin-top:.5rem">${glaeser.length ? `<strong>${glaeserText(glaeser.length)}, ${kgText(los.filledG)}</strong>${los.amountKg?` · Rest ${kgText(los.amountKg*1000-los.filledG)}`:''}` : 'Noch nicht abgefüllt.'}</div>
+        ${summen.map(s => `<div class="muted" style="font-size:.85rem">${s.soll} g: ${s.anzahl} × · Ø ${fmtNum(Math.round(s.schnitt*10)/10)} g (${s.min}–${s.max} g)${s.unter?` · <strong>${s.unter} unter Soll</strong>`:''}</div>`).join('')}
+        ${los.notes?`<div style="margin-top:.4rem;white-space:pre-wrap;font-size:.85rem">${esc(los.notes)}</div>`:''}
+      </div>
+    </div>
+    ${glaeser.length ? '<button class="btn btn-primary" id="btn-print-los" style="margin-bottom:.4rem">🖨 Abfüllprotokoll drucken</button>' : ''}
+    ${tage.map((t, i) => `
+      <h2 class="section-h">${t.tag ? fmtDate(t.tag) : 'Zeit unbekannt'} · ${glaeserText(t.glaeser.length)}</h2>
+      <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.5rem">
+        ${tage.length>1?`<button class="btn btn-ghost btn-sm" data-druck="${i}">🖨 Nur diesen Tag</button>`:''}
+        ${andere.length?`<button class="btn btn-ghost btn-sm" data-umbuchen="${i}">Anderem Eimer zuordnen</button>`:''}
+      </div>
+      <ul class="card-list">${t.glaeser.slice().reverse().map(g => `
+        <li class="card" data-glas="${esc(g.id)}" style="padding:.5rem .8rem">
+          <div class="card-main"><div class="card-sub">Nr. ${g.nr}${g.date?' · '+esc(g.date.slice(11,16)):''} · ${g.durationS} s${g.notes?' · '+esc(g.notes):''}</div></div>
+          <div class="badge">${g.weightG} g</div>
+        </li>`).join('')}</ul>`).join('')}`;
+
+  document.getElementById('btn-edit-los').onclick = () => losForm(los, settings, neuZeichnen, () => { if (nav.view==='abfuelllos') go('abfuellung'); });
+  const druck = document.getElementById('btn-print-los');
+  if (druck) druck.onclick = () => printAbfuellung(los, glaeser);
+  app.querySelectorAll('[data-druck]').forEach(b => { b.onclick = () => printAbfuellung(los, tage[+b.dataset.druck].glaeser, true); });
+  app.querySelectorAll('[data-umbuchen]').forEach(b => { b.onclick = () => {
+    const l = tage[+b.dataset.umbuchen].glaeser;
+    openModal('Anderem Eimer zuordnen', `
+      <p class="muted">${glaeserText(l.length)} von „${esc(losName(los))}“ umbuchen auf:</p>
+      <label class="lbl">Eimer</label>${losAuswahl(false)}`,
+      async (data, close) => {
+        await api('POST', './api/honey_fillings/umbuchen', {ids: l.map(g => g.id), lotId: data.lotId});
+        close(); neuZeichnen();
+      });
+  }; });
+  app.querySelectorAll('[data-glas]').forEach(el => { el.onclick = () => {
+    const g = glaeser.find(x => x.id === el.dataset.glas);
+    openModal('Glas Nr. ' + g.nr, `
+      <p class="muted">${g.date?fmtDateTime(g.date):'Zeit unbekannt'} · Soll ${g.targetG} g · ${g.durationS} s</p>
+      <label class="lbl">Gewicht (g)</label>
+      <input class="inp" name="weightG" type="number" step="1" min="0" value="${g.weightG}">
+      <label class="lbl">Eimer</label>${losAuswahl(true)}
+      <label class="lbl">Notiz</label>
+      <input class="inp" name="notes" type="text" value="${esc(g.notes||'')}">`,
+      async (data, close) => {
+        const gewicht = parseInt(data.weightG);
+        if (!(gewicht >= 0)) return alert('Bitte das Gewicht als Zahl eingeben.');
+        await api('PUT', './api/honey_fillings/' + g.id, {weightG: gewicht, notes: data.notes});
+        if (data.lotId) await api('POST', './api/honey_fillings/umbuchen', {ids: [g.id], lotId: data.lotId});
+        close(); neuZeichnen();
+      },
+      async (close) => {
+        if (!confirm('Dieses Glas aus dem Protokoll löschen?')) return;
+        await api('DELETE', './api/honey_fillings/' + g.id);
+        close(); neuZeichnen();
+      });
+  }; });
+}
+
+function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
+  const heute = new Date().toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric'});
+  const gramm = glaeser.reduce((a, g) => a + (g.weightG || 0), 0);
+  const tage = [...new Set(glaeser.map(g => (g.date||'').slice(0,10)).filter(Boolean))].sort();
+  const zeile = (a, b) => b ? `<tr><th>${a}</th><td>${b}</td></tr>` : '';
+  const zahl = (n) => fmtNum(Math.round(n*10)/10);
+  return `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Abfüllprotokoll ${esc(losName(los))}</title>
+    <style>
+      @page{margin:1.5cm}
+      body{font-family:Arial,sans-serif;margin:0;color:#000;font-size:11px}
+      @media screen{body{margin:1.5cm}}
+      h1{font-size:18px;margin:0 0 .1cm 0} h2{font-size:13px;margin:.6cm 0 .2cm}
+      .sub{color:#555;margin-bottom:.4cm}
+      table{border-collapse:collapse;width:100%}
+      th,td{border:1px solid #999;padding:3px 6px;text-align:left;vertical-align:top}
+      th{background:#f0f0f0} .r{text-align:right}
+      table.kopf{width:auto;min-width:60%} table.kopf th{width:4.5cm}
+      tr{page-break-inside:avoid} thead{display:table-header-group}
+    </style></head><body>
+    <h1>Abfüllprotokoll</h1>
+    <div class="sub">${betrieb?esc(betrieb)+' · ':''}gedruckt am ${heute}</div>
+    <table class="kopf">
+      ${zeile('Losnummer', `<strong>${esc(losName(los))}</strong>`)}
+      ${zeile('Angabe auf dem Glas', los.lot ? 'L ' + esc(los.lot) : '')}
+      ${zeile('Honigsorte', esc(los.honeyType||'–'))}
+      ${zeile('Datum auf dem Eimer', los.date ? fmtDate(los.date) : '')}
+      ${zeile('Eimer', los.buckets > 1 ? los.buckets : '')}
+      ${zeile('Honig insgesamt', los.amountKg ? esc(kgZahl(los.amountKg)) + ' kg' : '')}
+      ${zeile('Abgefüllt am', tage.map(fmtDate).join(', ') || 'unbekannt')}
+      ${zeile('Abgefüllt', `${glaeserText(glaeser.length)}, ${kgText(gramm)}`)}
+      ${zeile('Rest im Eimer', !nurTag && los.amountKg ? kgText(los.amountKg*1000-gramm) : '')}
+      ${zeile('Notizen', esc(los.notes||'').replace(/\n/g,'<br>'))}
+    </table>
+    <h2>Zusammenfassung</h2>
+    <table><thead><tr><th>Glasgröße</th><th class="r">Gläser</th><th class="r">Summe</th><th class="r">Durchschnitt</th><th class="r">Leichtestes</th><th class="r">Schwerstes</th><th class="r">Unter Soll</th><th class="r">Ø Füllzeit</th></tr></thead><tbody>
+    ${abfuellSummen(glaeser).map(s => `<tr><td>${s.soll} g</td><td class="r">${s.anzahl}</td><td class="r">${kgText(s.summe)}</td><td class="r">${zahl(s.schnitt)} g</td><td class="r">${s.min} g</td><td class="r">${s.max} g</td><td class="r">${s.unter}</td><td class="r">${s.dauer?Math.round(s.dauer)+' s':'–'}</td></tr>`).join('')}
+    </tbody></table>
+    <h2>Alle Gläser</h2>
+    <table><thead><tr><th class="r">Lfd.</th><th class="r">Glas-Nr.</th><th>Zeit</th><th class="r">Soll</th><th class="r">Ist</th><th class="r">Abweichung</th><th>Glas</th><th class="r">Füllzeit</th><th>Hinweis</th></tr></thead><tbody>
+    ${glaeser.map((g, i) => { const ab = g.weightG - g.targetG; return `<tr><td class="r">${i+1}</td><td class="r">${g.nr}</td><td>${g.date?fmtDateTime(g.date):'unbekannt'}</td><td class="r">${g.targetG} g</td><td class="r">${g.weightG} g</td><td class="r">${ab>0?'+':ab<0?'−':''}${Math.abs(ab)} g</td><td>${esc(g.glass||'')}</td><td class="r">${g.durationS} s</td><td>${esc(g.notes||'')}</td></tr>`; }).join('')}
+    </tbody></table>
+    <p style="color:#555">Gewichte laut Waage des Abfüllers.</p>
+    <script>window.onload=()=>{window.print();}<\/script>
+    </body></html>`;
+}
+function printAbfuellung(los, glaeser, nurTag) {
+  const w = window.open('', '_blank');
+  if (!w) { alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
+  w.document.write(abfuellDruckHTML(los, glaeser, nurTag, getApiaryName()));
+  w.document.close();
 }
 
 /* ---------- Honig-Rühren (cremig rühren) ---------- */
