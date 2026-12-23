@@ -100,7 +100,7 @@ def test_standort_loeschen_loescht_voelker_und_eintraege(app):
 
 # ---------- Eintraege + Fotos ----------
 
-def test_eintrag_put_ersetzt_ganz(app):
+def test_eintrag_put_aendert_nur_mitgeschickte_felder(app):
     _, cid = _volk(app)
     eid = app.post("/api/entries", {"colonyId": cid, "date": "2026-11-15", "type": "Varroa-Zählung",
                                     "varroaCount": "12", "varroaAnts": True, "obs": ["queen_seen"],
@@ -109,6 +109,10 @@ def test_eintrag_put_ersetzt_ganz(app):
     assert e["varroaCount"] == "12" and e["varroaAnts"] == 1
     assert e["obs"] == ["queen_seen"] and e["obs_extra"] == {"a": 1}
     app.put(f"/api/entries/{eid}", {"date": "2026-11-16", "type": "Sonstiges"})
+    e = app.get(f"/api/entries?colonyId={cid}")[0]
+    assert (e["date"], e["type"]) == ("2026-11-16", "Sonstiges")
+    assert e["varroaCount"] == "12" and e["varroaAnts"] == 1 and e["obs"] == ["queen_seen"]
+    app.put(f"/api/entries/{eid}", {"varroaCount": "", "varroaAnts": False, "obs": []})
     e = app.get(f"/api/entries?colonyId={cid}")[0]
     assert e["varroaCount"] == "" and e["varroaAnts"] == 0 and e["obs"] == []
 

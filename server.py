@@ -525,9 +525,14 @@ PUT_OHNE = {
 }
 PUT_OHNE_STANDARD = {"createdAt"}
 # Tabellen, bei denen PUT nur mitgeschickte Felder aendert (sonst: fehlend = Standardwert)
-PUT_TEILWEISE = {"colonies"}
+PUT_TEILWEISE = {"colonies", "entries", "honey_stir_entries"}
 # Tabellen ohne PUT-Endpunkt
 PUT_GESPERRT = {"sirup_calc"}
+# Neuanlage nur, wenn es den Datensatz gibt, zu dem sie gehoert - sonst meldet die App
+# "gespeichert", und der Eintrag ist nirgends zu sehen (Volk auf dem zweiten Handy geloescht).
+GEHOERT_ZU = {"entries": ("colonyId", "colonies", "Das Volk"),
+              "colonies": ("apiaryId", "apiaries", "Der Standort"),
+              "honey_stir_entries": ("batchId", "honey_stir_batches", "Die Charge")}
 NICHT_GEFUNDEN = "Nicht gespeichert: Der Datensatz existiert nicht mehr (inzwischen gelöscht?)"
 # Bei diesen Tabellen setzt der Server createdAt bei der Neuanlage selbst
 POST_CREATED_JETZT = {"scales", "trachten", "honey_harvests", "honey_stir_batches",
@@ -838,11 +843,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length",str(len(body)))
         self.end_headers(); self.wfile.write(body)
 
-    def _bytes(self, data, ct, code=200, cache=False):
+    def _bytes(self, data, ct, code=200, cache=False, etag=None):
         self.send_response(code)
         self.send_header("Content-Type",ct)
         self.send_header("Content-Length",str(len(data)))
         if cache: self.send_header("Cache-Control","public,max-age=31536000,immutable")
+        if etag: self.send_header("ETag",etag); self.send_header("Cache-Control","no-cache")
         self.end_headers(); self.wfile.write(data)
 
     def _err(self, code, msg): self._json({"error":msg}, code)
@@ -1134,8 +1140,13 @@ class Handler(BaseHTTPRequestHandler):
             })
         if path=="/api/logo":
             if not os.path.isfile(LOGO_PATH): return self._err(404,"Kein Logo")
+            st=os.stat(LOGO_PATH); etag=f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+            if self.headers.get("If-None-Match")==etag:
+                self.send_response(304)
+                self.send_header("ETag",etag); self.send_header("Cache-Control","no-cache")
+                return self.end_headers()
             with open(LOGO_PATH,"rb") as f: data=f.read()
-            return self._bytes(data,"image/jpeg")
+            return self._bytes(data,"image/jpeg",etag=etag)
         from urllib.parse import urlparse, parse_qs
         q=parse_qs(urlparse(self.path).query); con=db()
         try:
@@ -1294,6 +1305,8 @@ class Handler(BaseHTTPRequestHandler):
                     target=(self._rjson() or {}).get("apiaryId")
                     row=con.execute("SELECT name FROM colonies WHERE id=?",(cid,)).fetchone()
                     if not row: return self._err(404,NICHT_GEFUNDEN)
+                    fehlt=target and self._bezug_fehlt(con,"colonies",{"apiaryId":target})
+                    if fehlt: return self._err(404,fehlt)
                     name=(row["name"] or "").removeprefix("Archiv-") or row["name"]
                     con.execute("UPDATE colonies SET archived=0,archivedAt=NULL,name=? WHERE id=?",(name,cid))
                     if target: con.execute("UPDATE colonies SET apiaryId=? WHERE id=?",(target,cid))
@@ -1307,6 +1320,8 @@ class Handler(BaseHTTPRequestHandler):
                 body=self._rjson()
                 target=body.get("apiaryId","")
                 if not target: return self._err(400,"apiaryId fehlt")
+                fehlt=self._bezug_fehlt(con,"colonies",{"apiaryId":target})
+                if fehlt: return self._err(404,fehlt)
                 con.execute("UPDATE colonies SET apiaryId=? WHERE id=?",(target,cid))
                 con.commit(); return self._json({"ok":True})
 
@@ -1386,6 +1401,8 @@ class Handler(BaseHTTPRequestHandler):
                 if tabelle not in PUT_GESPERRT: self._aendern(con,tabelle,rid,body)
                 return self._json({"id":rid})
             werte=werte_aus_body(tabelle, body, "post")
+            fehlt=self._bezug_fehlt(con,tabelle,werte)
+            if fehlt: return self._err(404,fehlt)
             rid=rid or new_id(); werte["id"]=rid
             jetzt=now_iso()
             if tabelle in POST_CREATED_JETZT: werte["createdAt"]=jetzt
@@ -1420,20 +1437,31 @@ class Handler(BaseHTTPRequestHandler):
         con=db()
         try:
             body=self._rjson()
-            m=re.match(r"^/api/([a-z_]+)/([^/]+)$",path)
+            m=re.match(r"^/api/([a-z_]+)/([^/]+)$",path.split("?",1)[0])  # "?teil=1": siehe putEintrag in app.js
             if not m or m.group(1) not in SCHEMA or m.group(1) in PUT_GESPERRT:
                 return self._err(404,"Not found")
             tabelle,rid=m.group(1),m.group(2)
             if not ID_RE.match(rid): return self._err(400,"Bad id")
+            if tabelle=="colonies":
+                fehlt=self._bezug_fehlt(con,tabelle,{k:v for k,v in body.items() if k=="apiaryId"})
+                if fehlt: return self._err(404,fehlt)
             if not self._aendern(con,tabelle,rid,body): return self._err(404,NICHT_GEFUNDEN)
             self._json({"ok":True})
         finally: con.close()
 
+    def _bezug_fehlt(self, con, tabelle, werte):
+        """Meldung, wenn das Volk/der Standort/die Charge zu dieser Zeile fehlt, sonst None."""
+        if tabelle not in GEHOERT_ZU: return None
+        spalte,ziel,was=GEHOERT_ZU[tabelle]
+        if spalte not in werte: return None
+        if con.execute(f"SELECT 1 FROM {ziel} WHERE id=?",(werte[spalte],)).fetchone(): return None
+        return f"Nicht gespeichert: {was} dazu existiert nicht (mehr) – inzwischen gelöscht?"
+
     def _aendern(self, con, tabelle, rid, body):
         """Aendert eine Zeile (mit commit). False, wenn es sie nicht (mehr) gibt."""
         if not con.execute(f"SELECT 1 FROM {tabelle} WHERE id=?",(rid,)).fetchone(): return False
-        # colonies: nur mitgeschickte Felder (PUT_TEILWEISE). Die App schickt seit
-        # v2.9.58 nur geaenderte Felder (putColony in app.js) - so ueberschreibt ein
+        # Voelker und Eintraege: nur mitgeschickte Felder (PUT_TEILWEISE). Die App schickt
+        # nur geaenderte Felder (putColony/putEintrag in app.js) - so ueberschreibt ein
         # laenger offener Tab / zweites Geraet keine Felder, die es gar nicht
         # geaendert hat. Dasselbe Feld auf zwei Geraeten: der Letzte gewinnt.
         werte=werte_aus_body(tabelle, body, "put")
@@ -1441,7 +1469,7 @@ class Handler(BaseHTTPRequestHandler):
         if tabelle=="entries":
             old=con.execute("SELECT photos,photoIds FROM entries WHERE id=?",(rid,)).fetchone()
             alte_fotos=photo_ids(entry_photos(old)) if old else []
-            if not werte["date"]: del werte["date"]  # leeres Datum: das bisherige behalten
+            if not werte.get("date"): werte.pop("date",None)  # leeres Datum: das bisherige behalten
         elif tabelle=="honey_stir_entries":
             old=con.execute("SELECT photos FROM honey_stir_entries WHERE id=?",(rid,)).fetchone()
             alte_fotos=photo_ids(json.loads(old["photos"] or "[]")) if old else []
@@ -1449,8 +1477,17 @@ class Handler(BaseHTTPRequestHandler):
             werte["name"]=body.get("name","").strip()
         elif tabelle in ("honey_sales","honey_costs"):
             werte["updatedAt"]=now_iso()
+        elif tabelle=="honey_products" and "sortOrder" not in body:
+            del werte["sortOrder"]  # zweiter Versuch einer Neuanlage: Platz in der Liste behalten
+        elif tabelle=="apiaries":
+            # Erinnerungen und Ernten speichern den Namen mit und gruppieren danach
+            for t in ("reminders","honey_harvests"):
+                con.execute(f"UPDATE {t} SET apiaryName=? WHERE apiaryId=?",(werte["name"],rid))
         zeile_aendern(con, tabelle, rid, werte)
-        if alte_fotos:
+        if tabelle=="entries" and "photos" in werte:
+            # Altspalte leeren, sonst kaeme das letzte entfernte Foto von dort zurueck
+            con.execute("UPDATE entries SET photoIds=NULL WHERE id=?",(rid,))
+        if alte_fotos and "photos" in werte:
             neue=photo_ids(body.get("photos",[]))
             delete_photos(con,[p for p in alte_fotos if p not in neue])
         con.commit(); return True
