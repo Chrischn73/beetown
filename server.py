@@ -132,7 +132,7 @@ def login_gesperrt_noch(ip):
         return int(rest) + 1 if rest > 0 else 0
 
 
-def login_fehlversuch(ip):
+def login_fehlversuch(ip, grenze=LOGIN_MAX_FEHLVERSUCHE):
     """Zaehlt einen Fehlversuch. Liefert die Sperrzeit in Sekunden, falls die IP
     damit gesperrt wird, sonst 0."""
     jetzt = time.time()
@@ -142,9 +142,9 @@ def login_fehlversuch(ip):
             del _login_fehler[k]
         e = _login_fehler.setdefault(ip, {"anzahl": 0, "zuletzt": 0.0, "gesperrt_bis": 0.0})
         e["anzahl"] += 1; e["zuletzt"] = jetzt
-        if e["anzahl"] >= LOGIN_MAX_FEHLVERSUCHE:
+        if e["anzahl"] >= grenze:
             e["anzahl"] = 0; e["gesperrt_bis"] = jetzt + LOGIN_SPERRE_SEKUNDEN
-            print(f"Login-Bremse: {ip} nach {LOGIN_MAX_FEHLVERSUCHE} Fehlversuchen "
+            print(f"Login-Bremse: {ip} nach {grenze} Fehlversuchen "
                   f"{LOGIN_SPERRE_SEKUNDEN // 60} Min. gesperrt", file=sys.stderr, flush=True)
             return LOGIN_SPERRE_SEKUNDEN
         return 0
@@ -153,6 +153,41 @@ def login_fehlversuch(ip):
 def login_erfolg(ip):
     with _login_lock:
         _login_fehler.pop(ip, None)
+
+
+def login_schluessel(ip, weitergeleitet):
+    """[(Schluessel, Grenze)] fuer die Login-Bremse. Hinter einem Proxy (nginx, https)
+    kommen alle Geraete von derselben IP, dann zaehlt das Geraet aus X-Forwarded-For.
+    Den Kopf kann jeder faelschen, deshalb gilt je Absender zusaetzlich eine Gesamtgrenze."""
+    geraet = (weitergeleitet or "").split(",")[-1].strip()[:45]
+    if not geraet: return [(ip, LOGIN_MAX_FEHLVERSUCHE)]
+    return [(f"{geraet!r} ueber {ip}", LOGIN_MAX_FEHLVERSUCHE), (f"alle ueber {ip}", LOGIN_MAX_FEHLVERSUCHE * 5)]
+
+
+# Druckseiten fuer die iPhone-App (seit v2.9.70): Als App vom Startbildschirm ignoriert iOS
+# window.print(), deshalb oeffnet app.js die Seite in Safari. Dort ist man nicht angemeldet,
+# also genuegt der zufaellige Link. Nur im Speicher und nur wenige Minuten gueltig.
+DRUCK_GUELTIG_SEKUNDEN = 5 * 60
+DRUCK_MAX_BYTES = 5_000_000
+DRUCK_MAX_SEITEN = 10
+_druck_lock = threading.Lock()
+_druckseiten = {}   # Schluessel -> (gueltig bis, HTML)
+
+
+def druckseite_ablegen(html):
+    jetzt = time.time()
+    with _druck_lock:
+        for k in [k for k, (bis, _) in _druckseiten.items() if bis < jetzt]: del _druckseiten[k]
+        while len(_druckseiten) >= DRUCK_MAX_SEITEN: del _druckseiten[next(iter(_druckseiten))]
+        schluessel = secrets.token_urlsafe(24)
+        _druckseiten[schluessel] = (jetzt + DRUCK_GUELTIG_SEKUNDEN, html)
+    return schluessel
+
+
+def druckseite_holen(schluessel):
+    with _druck_lock:
+        bis, html = _druckseiten.get(schluessel, (0, None))
+    return html if bis >= time.time() else None
 
 
 def _sperr_text(sekunden):
@@ -1031,10 +1066,11 @@ class Handler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, ValueError):
             return {}
 
-    def _html(self, text, code=200):
+    def _html(self, text, code=200, kopf=()):
         body=text.encode()
         self.send_response(code)
         self.send_header("Content-Type","text/html; charset=utf-8")
+        for name,wert in kopf: self.send_header(name,wert)
         self.send_header("Content-Length",str(len(body)))
         self.end_headers(); self.wfile.write(body)
 
@@ -1076,18 +1112,18 @@ class Handler(BaseHTTPRequestHandler):
     def _post_login(self):
         if not zugang_eingerichtet(): return self._redirect("/einrichten")
         form=self._rform()
-        ip=self.client_address[0]
-        rest=login_gesperrt_noch(ip)
+        schluessel=login_schluessel(self.client_address[0], self.headers.get("X-Forwarded-For"))
+        rest=max(login_gesperrt_noch(k) for k,_ in schluessel)
         if rest:
             # Waehrend der Sperre wird das Passwort gar nicht erst geprueft -
             # sonst liesse sich trotz Sperre weiter durchprobieren.
             return self._html(_seite_login(_sperr_text(rest)), 429)
         if not pruefe_zugang_passwort(form.get("passwort","")):
             time.sleep(0.3)
-            rest=login_fehlversuch(ip)
+            rest=max([login_fehlversuch(k,grenze) for k,grenze in schluessel])
             return self._html(_seite_login(_sperr_text(rest) if rest else "Falsches Passwort."),
                               429 if rest else 200)
-        login_erfolg(ip)
+        login_erfolg(schluessel[0][0])
         self._setze_zugang_cookie_und_redirect("/")
 
     def _post_zuruecksetzen(self):
@@ -1127,6 +1163,7 @@ class Handler(BaseHTTPRequestHandler):
         # /login umgeleitet werden, sonst schlaegt jedes SW-Update fehl).
         if p in ("/sw.js","/manifest.json","/icon-192.png","/icon-512.png"): return self.serve_static(p)
         if p.startswith("/api/abfueller/"): return self._api(self.abfueller, p)
+        if p.startswith("/druck/"): return self._druckseite(p[len("/druck/"):])
         zugang=self._zugang_pruefen()
         if p=="/einrichten":
             if zugang_eingerichtet(): return self._redirect("/")
@@ -1171,6 +1208,16 @@ class Handler(BaseHTTPRequestHandler):
         if zugang is not True: return self._ablehnen(403,"Nicht angemeldet")
         if self.path.startswith("/api/"): return self._api(self.api_delete, self.path)
         self._err(404,"Not found")
+
+    def _druckseite(self, schluessel):
+        html=druckseite_holen(schluessel)
+        kopf=[("Cache-Control","no-store"),("Referrer-Policy","no-referrer"),
+              ("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:")]
+        if html is None:
+            return self._html('<!DOCTYPE html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+                              '<title>Abgelaufen</title><p style="font:18px Arial;margin:2em">Dieser Druck-Link ist abgelaufen. '
+                              'Bitte in BeeTown noch einmal auf „Drucken“ tippen.</p></html>',404,kopf)
+        self._html(html,200,kopf)
 
     def abfueller(self, path):
         """Schnittstelle fuer den Honigabfueller, eigener Schluessel statt Login."""
@@ -1472,6 +1519,12 @@ class Handler(BaseHTTPRequestHandler):
                 con2.commit()
             finally: con2.close()
             return self._json({"ok":True})
+        if path=="/api/druckseite":
+            if int(self.headers.get("Content-Length",0) or 0)>DRUCK_MAX_BYTES:
+                return self._ablehnen(413,"Die Druckseite ist zu groß")
+            seite=self._rjson().get("html")
+            if not isinstance(seite,str) or not seite: raise ValueError("html fehlt")
+            return self._json({"pfad":"/druck/"+druckseite_ablegen(seite)})
         if path=="/api/abfueller_schluessel":
             # Neuer Schluessel, der alte gilt sofort nicht mehr. Im Klartext gibt es ihn nur in dieser Antwort.
             schluessel=secrets.token_hex(16)

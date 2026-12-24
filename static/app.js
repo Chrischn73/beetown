@@ -3643,10 +3643,7 @@ function printAllList(all, settings) {
     ${DRUCK_FUSS}
     </body></html>`;
 
-  const w = window.open('', '_blank');
-  if(!w){ alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
-  w.document.write(html);
-  w.document.close();
+  druckeSeite(html);
 }
 
 /* ---------- Honig-Ernte ---------- */
@@ -3847,6 +3844,24 @@ const DRUCK_FUSS = `
     <script>
       window.onload=()=>{ if(!/iPhone|iPad|iPod/.test(navigator.userAgent) && !(/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints>1)) window.print(); };
     <\/script>`;
+
+/* Als App vom Startbildschirm ignoriert iOS window.print() ohne Meldung (Test 24.12.2026).
+   Dort geht die Seite über einen kurzlebigen Link nach Safari. x-safari- gibt es nur für https. */
+const istIPhoneApp = () => istIPhone() && (navigator.standalone === true || matchMedia('(display-mode: standalone)').matches);
+async function druckeSeite(html) {
+  if (!istIPhoneApp()) {
+    const w = window.open('', '_blank');
+    if (!w) return alert('Bitte Pop-ups erlauben, um zu drucken.');
+    w.document.write(html);
+    w.document.close();
+    return;
+  }
+  if (location.protocol !== 'https:') return alert('In der App druckt das iPhone nur, wenn BeeTown über https läuft. Bitte BeeTown in Safari öffnen und dort drucken.');
+  try {
+    const {pfad} = await api('POST', './api/druckseite', {html});
+    location.href = 'x-safari-https://' + location.host + pfad;
+  } catch(e) { alert('Drucken nicht möglich: ' + e.message); }
+}
 
 /* ---------- Abfüllung: Eimer (Lose) und gefüllte Gläser (seit v2.9.67) ----------
    Die Gläser meldet der Honigabfüller (HaniMandl) selbst, siehe Handler.abfueller() in
@@ -4271,9 +4286,8 @@ function etikettForm(los, settings) {
       if (!ort) return alert('Bitte den Ort angeben.');
       /* Vor jedem await öffnen, sonst blockt das iPhone das neue Fenster */
       const zeilen = etikettZeilen(los.honeyType, ort, data.mhd), iphone = istIPhone();
-      const w = window.open(iphone ? '' : './api/etiketten.pdf?' + new URLSearchParams({z1: zeilen[0], z2: zeilen[1], z3: zeilen[2]}), '_blank');
-      if (!w) return alert('Bitte Pop-ups erlauben, um zu drucken.');
-      if (iphone) { w.document.write(etikettDruckHTML(zeilen, textBreite)); w.document.close(); }
+      if (iphone) druckeSeite(etikettDruckHTML(zeilen, textBreite));
+      else if (!window.open('./api/etiketten.pdf?' + new URLSearchParams({z1: zeilen[0], z2: zeilen[1], z3: zeilen[2]}), '_blank')) return alert('Bitte Pop-ups erlauben, um zu drucken.');
       close();
       if (ort === zuletzt) return;
       const frisch = await apiGet('./api/settings');
@@ -4351,10 +4365,7 @@ function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
     </body></html>`;
 }
 function printAbfuellung(los, glaeser, nurTag) {
-  const w = window.open('', '_blank');
-  if (!w) { alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
-  w.document.write(abfuellDruckHTML(los, glaeser, nurTag, getApiaryName()));
-  w.document.close();
+  druckeSeite(abfuellDruckHTML(los, glaeser, nurTag, getApiaryName()));
 }
 
 /* ---------- Honig-Rühren (cremig rühren) ---------- */
@@ -4964,10 +4975,7 @@ function printFuetterungsvorschlagList(apiaryName, tierKey, rows, gesamt, fmtKg)
     <div class="gesamt">Gesamt für den Stand: ${gesamt.toFixed(1).replace('.',',')} L</div>
     ${DRUCK_FUSS}
     </body></html>`;
-  const w = window.open('', '_blank');
-  if(!w){ alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
-  w.document.write(html);
-  w.document.close();
+  druckeSeite(html);
 }
 
 async function renderSirupCalc() {
@@ -5432,10 +5440,7 @@ function printVarroaList(items) {
     <tbody>${rowsHtml}</tbody></table>
     ${DRUCK_FUSS}
     </body></html>`;
-  const w = window.open('', '_blank');
-  if(!w){ alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
-  w.document.write(html);
-  w.document.close();
+  druckeSeite(html);
 }
 
 async function renderGewicht() {
@@ -5822,10 +5827,7 @@ function printGewichtList(all, fmtKg) {
     <tbody>${rows}</tbody></table>
     ${DRUCK_FUSS}
     </body></html>`;
-  const w = window.open('', '_blank');
-  if(!w){ alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
-  w.document.write(html);
-  w.document.close();
+  druckeSeite(html);
 }
 
 /* ---------- Honig-Verkauf ---------- */
@@ -6734,10 +6736,7 @@ function printVerkaufList(filtered, cols, wj, revenue, sorten){
     <tbody>${sortenHtml}</tbody></table>
     ${DRUCK_FUSS}
     </body></html>`;
-  const w = window.open('', '_blank');
-  if(!w){ alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
-  w.document.write(html);
-  w.document.close();
+  druckeSeite(html);
 }
 
 function printKostenList(filtered, wj, sum){
@@ -6758,10 +6757,7 @@ function printKostenList(filtered, wj, sum){
     <tbody>${rowsHtml}</tbody></table>
     ${DRUCK_FUSS}
     </body></html>`;
-  const w = window.open('', '_blank');
-  if(!w){ alert('Bitte Pop-ups erlauben, um zu drucken.'); return; }
-  w.document.write(html);
-  w.document.close();
+  druckeSeite(html);
 }
 
 /* ---------- Archiv ---------- */

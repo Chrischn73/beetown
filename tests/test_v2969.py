@@ -45,7 +45,8 @@ def test_text_und_datum():
 def test_jede_druckseite_hat_den_knopf():
     with open(os.path.join(PROJEKT, "static", "app.js"), encoding="utf-8") as f:
         js = f.read()
-    assert js.count("window.open('', '_blank')") == 7
+    assert js.count("window.open('', '_blank')") == 1     # nur in druckeSeite()
+    assert len(re.findall(r"^ +(?:if \(iphone\) )?druckeSeite\(", js, re.M)) == 8
     assert js.count("${DRUCK_FUSS}") == 8                 # dazu die Etiketten auf dem iPhone
 
 
