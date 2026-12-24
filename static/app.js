@@ -3,16 +3,20 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.70';
+const APP_VERSION = 'v2.9.71';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
    wegen eines belegten Port 80 auf einem Ausweich-Port (landingPort aus
    /api/platform), muss dieser mit angegeben werden - sonst landet der Link
-   auf Port 80, wo nichts (Passendes) antwortet. */
-function setupPortalUrl(landingPort, path){
-  const port=landingPort||80;
-  return location.protocol+'//'+location.hostname+(port!==80?':'+port:'')+path;
+   auf Port 80, wo nichts (Passendes) antwortet.
+   Ueber https laeuft BeeTown hinter einem Proxy (nginx), der nur die App
+   kennt. Das Portal spricht http und bleibt im Heimnetz: Adresse des Servers.
+   ziel = Antwort von /api/platform */
+function setupPortalUrl(ziel, path){
+  const port=ziel.landingPort||80;
+  const https=location.protocol==='https:' && ziel.lanIp;
+  return (https ? 'http://'+ziel.lanIp : location.protocol+'//'+location.hostname)+(port!==80?':'+port:'')+path;
 }
 
 const KAEFIG_SVG = `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg" style="vertical-align:middle;display:inline-block"><line x1="3" y1="0" x2="3" y2="14" stroke="currentColor" stroke-width="1.6"/><line x1="7" y1="0" x2="7" y2="14" stroke="currentColor" stroke-width="1.6"/><line x1="11" y1="0" x2="11" y2="14" stroke="currentColor" stroke-width="1.6"/><line x1="0" y1="4" x2="14" y2="4" stroke="currentColor" stroke-width="1.6"/><line x1="0" y1="10" x2="14" y2="10" stroke="currentColor" stroke-width="1.6"/></svg>`;
@@ -1597,7 +1601,7 @@ function homeBtnKeysAt(place) {
     (k!=='hilfe' || window._setupPortal));
 }
 function homeBtnGo(key) {
-  if(key==='hilfe'){ window.location.href=setupPortalUrl(setupLandingPort,'/hilfe'); return; }
+  if(key==='hilfe'){ window.location.href=setupPortalUrl(setupZiel,'/hilfe'); return; }
   go(key);
 }
 function barViewActive(key) {
@@ -1711,7 +1715,7 @@ backBtn.addEventListener('click',()=>{
    damit normale Nutzer die Update-Seite nicht extra ansteuern muessen,
    um von einem verfuegbaren Update zu erfahren. */
 let piUpdateAvailable=false;
-let setupLandingPort=80;
+let setupZiel={};
 function updatePiUpdateBadge(){
   const el=document.getElementById('update-badge-tag');
   if(el) el.style.display=piUpdateAvailable?'':'none';
@@ -1721,7 +1725,7 @@ function updatePiUpdateBadge(){
     const r=await fetch('./api/platform');
     const d=await r.json();
     piUpdateAvailable=!!(d && d.setupPortal && d.updateAvailable);
-    setupLandingPort=d.landingPort||80;
+    setupZiel=d||{};
     window._setupPortal=!!(d && d.setupPortal);
     updatePiUpdateBadge();
     updateBottomNav();
@@ -1748,7 +1752,7 @@ function setHeader(title,showBack){
     updEl.textContent='🔄 Update';
     updEl.title='Update verfügbar – antippen für Details';
     updEl.style.display='none';
-    updEl.onclick=()=>{ window.location.href=setupPortalUrl(setupLandingPort,'/update'); };
+    updEl.onclick=()=>{ window.location.href=setupPortalUrl(setupZiel,'/update'); };
     vEl.parentNode.insertBefore(updEl,vEl.nextSibling);
   }
   updatePiUpdateBadge();
@@ -1835,7 +1839,7 @@ async function renderApiaries() {
       usbWarningHTML=`<div class="banner-error" style="margin-bottom:1rem">
         <p style="margin:0">⚠️ Kein USB-Stick als Backup-Ziel eingerichtet – Backups liegen nur auf der SD-Karte.
         Bei einem Ausfall der SD-Karte sind dann <strong>alle</strong> Daten unwiderruflich verloren.</p>
-        <a class="btn btn-ghost block" href="${setupPortalUrl(pd.landingPort,'/backup')}">Jetzt einrichten</a>
+        <a class="btn btn-ghost block" href="${setupPortalUrl(pd,'/backup')}">Jetzt einrichten</a>
       </div>`;
     }
     /* Hinweis NUR nach einem naechtlichen Auto-Update, nicht nach einem
@@ -2046,7 +2050,7 @@ async function renderApiaries() {
   $('#open-requeue').onclick=()=>go('requeue');
   $('#open-settings').onclick=()=>go('settings');
   const hilfeBtn=$('#open-hilfe');
-  if(hilfeBtn) hilfeBtn.onclick=()=>{ window.location.href=setupPortalUrl(setupLandingPort,'/hilfe'); };
+  if(hilfeBtn) hilfeBtn.onclick=()=>{ window.location.href=setupPortalUrl(setupZiel,'/hilfe'); };
   const ae=$('#add-apiary-empty');
   if(ae) ae.onclick=()=>apiaryForm();
   app.querySelectorAll('[data-open]').forEach((el)=>el.onclick=()=>go('colonies',{apiaryId:el.dataset.open}));
@@ -7067,7 +7071,7 @@ async function renderSettings() {
       if(d && d.setupPortal){
         const setupLink=document.getElementById('setup-portal-link');
         const backupWrap=document.getElementById('backup-section-wrap');
-        if(setupLink){ setupLink.href=setupPortalUrl(d.landingPort,'/'); setupLink.style.display=''; }
+        if(setupLink){ setupLink.href=setupPortalUrl(d,'/'); setupLink.style.display=''; }
         if(backupWrap) backupWrap.style.display='none';
       }
       // "Daten bereinigen" nur mit einem ausreichend aktuellen Backup erlauben
@@ -7081,7 +7085,7 @@ async function renderSettings() {
         if(bl){
           bl.onclick=(ev)=>{
             ev.preventDefault();
-            if(d.setupPortal) window.location.href=setupPortalUrl(d.landingPort,'/backup');
+            if(d.setupPortal) window.location.href=setupPortalUrl(d,'/backup');
             else window.location.href='./api/backup?format=zip';
           };
         }

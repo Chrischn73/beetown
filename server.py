@@ -1363,6 +1363,7 @@ class Handler(BaseHTTPRequestHandler):
                 "recentBackup": recent_backup,
                 "lastBackupAt": last_backup.isoformat() if last_backup else None,
                 "landingPort": landing_port(),
+                "lanIp": eigene_adresse(),
             })
         if path=="/api/logo":
             if not os.path.isfile(LOGO_PATH): return self._err(404,"Kein Logo")
