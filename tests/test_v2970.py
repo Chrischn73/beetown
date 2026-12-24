@@ -24,7 +24,7 @@ def _druck(cleaning, tage):
 
 def _kaesten(html):
     zeilen = re.search(r'<table class="rein">.*?<tbody>(.*?)</tbody>', html, re.S)[1]
-    return {z[0]: re.findall(r'class="kasten">(.*?)<', z[1]) for z in re.findall(r"<tr><td>(.*?)</td>(.*?)</tr>", zeilen, re.S)}
+    return {z[0]: re.findall(r'class="kasten m">(.*?)<', z[1]) for z in re.findall(r"<tr><td>(.*?)</td>(.*?)</tr>", zeilen, re.S)}
 
 
 def test_haken_bleiben_beim_bearbeiten_und_aendern_sonst_nichts(app):

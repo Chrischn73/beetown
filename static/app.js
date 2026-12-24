@@ -3991,6 +3991,16 @@ function wasserLesen(text) {
   const n = Math.round(parseDecimal(text.replace('%', '')) * 10) / 10;
   return n >= 10 && n <= 30 ? n : NaN;
 }
+const ERWAERMT_MIT = ['Wärmeschrank', 'Wasserbad'];
+/* Angaben zum Erwärmen aus dem Formular; Text = Fehlermeldung */
+function waermeLesen(erwaermt, grad, womit) {
+  if (!erwaermt) return {warmed: false, warmTempC: 0, warmMethod: ''};
+  const n = Math.round(parseDecimal(grad.replace(/°\s*C?/i, '')) * 10) / 10;
+  if (!(n >= 20 && n <= 100)) return 'Bitte die Temperatur beim Erwärmen als Zahl zwischen 20 und 100 °C eingeben.';
+  if (!womit) return 'Bitte auswählen, womit der Honig erwärmt wurde.';
+  return {warmed: true, warmTempC: n, warmMethod: womit};
+}
+const waermeText = (l) => `${String(l.warmTempC).replace('.', ',')} °C, ${l.warmMethod}`;
 /* Honigverordnung, Anlage 2 */
 const wasserHinweis = (n) => n > 20 ? 'Über 20 %: laut Honigverordnung zu viel für Honig (Heidehonig bis 23 %).' : '';
 function losForm(existing, settings, onSaved, onDeleted) {
@@ -4014,6 +4024,14 @@ function losForm(existing, settings, onSaved, onDeleted) {
     <label class="lbl">Wassergehalt (%, optional)</label>
     <input class="inp" name="waterPct" type="text" inputmode="decimal" placeholder="z. B. 16,8" value="${existing?.waterPct ? zahlText(existing.waterPct, 1) : ''}">
     <p class="msg err" id="los-wasser" style="margin:.4rem 0 0" hidden></p>
+    <label class="check-item" style="margin-top:.8rem"><input type="checkbox" id="los-melitherm" ${existing?.melitherm?'checked':''}><span>Melitherm eingesetzt</span></label>
+    <label class="check-item" style="margin-top:.4rem"><input type="checkbox" id="los-erwaermt" ${existing?.warmed?'checked':''}><span>Honig erwärmt</span></label>
+    <div id="los-waerme" hidden>
+      <label class="lbl">Temperatur (°C)</label>
+      <input class="inp" name="warmTempC" type="text" inputmode="decimal" placeholder="z. B. 38" value="${existing?.warmTempC ? String(existing.warmTempC).replace('.', ',') : ''}">
+      <label class="lbl">Erwärmt im</label>
+      <select class="inp" name="warmMethod"><option value="">– bitte wählen –</option>${ERWAERMT_MIT.map(m => `<option ${m===existing?.warmMethod?'selected':''}>${m}</option>`).join('')}</select>
+    </div>
     <label class="lbl">Anzahl Eimer mit diesem Aufkleber</label>
     <input class="inp" name="buckets" type="number" min="1" step="1" value="${existing?.buckets||1}">
     <label class="lbl">Notizen (optional)</label>
@@ -4024,7 +4042,9 @@ function losForm(existing, settings, onSaved, onDeleted) {
       if (!(menge >= 0)) return alert('Bitte die Menge als Zahl eingeben.');
       const wasser = wasserLesen(data.waterPct);
       if (isNaN(wasser)) return alert('Bitte den Wassergehalt als Zahl zwischen 10 und 30 eingeben, z. B. 16,8.');
-      const werte = {...data, amountKg: menge, waterPct: wasser, buckets: Math.max(1, parseInt(data.buckets) || 1)};
+      const waerme = waermeLesen(document.getElementById('los-erwaermt').checked, data.warmTempC, data.warmMethod);
+      if (typeof waerme === 'string') return alert(waerme);
+      const werte = {...data, ...waerme, melitherm: document.getElementById('los-melitherm').checked, amountKg: menge, waterPct: wasser, buckets: Math.max(1, parseInt(data.buckets) || 1)};
       if (existing) await api('PUT', './api/honey_lots/' + existing.id, {...werte, status: document.getElementById('los-fertig').checked ? 'done' : 'active'});
       else await api('POST', './api/honey_lots', {...werte, neueId: neu});
       close();
@@ -4043,6 +4063,9 @@ function losForm(existing, settings, onSaved, onDeleted) {
     el.hidden = !el.textContent;
   };
   feld('waterPct').oninput = wasserZeigen;
+  const erwaermt = back.querySelector('#los-erwaermt');
+  erwaermt.onchange = () => { back.querySelector('#los-waerme').hidden = !erwaermt.checked; };
+  erwaermt.onchange();
   wasserZeigen();
   /* Vorschlag nachführen, solange die Losnummer nicht von Hand geändert wurde */
   let vorschlag = existing ? null : '';
@@ -4194,6 +4217,7 @@ async function renderAbfuellLos() {
           <button class="btn btn-ghost btn-sm" id="btn-edit-los" style="margin:0;width:auto;padding:.3rem .6rem">✏️ Bearbeiten</button>
         </div>
         <div class="muted" style="font-size:.85rem">${los.date?'Eimer vom '+fmtDate(los.date):'ohne Datum'}${los.buckets>1?` · ${los.buckets} Eimer`:''}${los.amountKg?` · ${esc(kgZahl(los.amountKg))} kg`:''}${los.waterPct?` · ${zahlText(los.waterPct, 1)} % Wasser`:''}</div>
+        ${los.melitherm || los.warmed ? `<div class="muted" style="font-size:.85rem">${[los.melitherm && 'Melitherm eingesetzt', los.warmed && 'erwärmt: ' + esc(waermeText(los))].filter(Boolean).join(' · ')}</div>` : ''}
         <div style="margin-top:.5rem">${glaeser.length ? `<strong>${glaeserText(glaeser.length)}, ${kgText(los.filledG)}</strong>${los.amountKg?` · Rest ${kgText(los.amountKg*1000-los.filledG)}`:''}` : 'Noch nicht abgefüllt.'}</div>
         ${summen.map(s => `<div class="muted" style="font-size:.85rem">${s.soll} g: ${s.anzahl} × · Ø ${fmtNum(Math.round(s.schnitt*10)/10)} g (${s.min}–${s.max} g)${s.unter?` · <strong>${s.unter} unter Soll</strong>`:''}</div>`).join('')}
         ${los.notes?`<div style="margin-top:.4rem;white-space:pre-wrap;font-size:.85rem">${esc(los.notes)}</div>`:''}
@@ -4451,7 +4475,8 @@ const dreiViertel = (css) => css.replace(/(\d+(?:\.\d+)?)(px|cm)\b/g, (_, n, ein
 function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
   const rein = reinigungLesen(los);
   /* Nicht abgehakt = leeres Kästchen, lässt sich auf dem Papier ankreuzen */
-  const kasten = (tag, k) => `<td class="m"><span class="kasten">${(rein[tag]||[]).includes(k)?'✓':''}</span></td>`;
+  const haken = (an) => `<span class="kasten m">${an?'✓':''}</span>`;
+  const kasten = (tag, k) => `<td class="m">${haken((rein[tag]||[]).includes(k))}</td>`;
   const heute = new Date().toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric'});
   const gramm = glaeser.reduce((a, g) => a + (g.weightG || 0), 0);
   const tage = [...new Set(glaeser.map(g => (g.date||'').slice(0,10)).filter(Boolean))].sort();
@@ -4492,6 +4517,8 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
       ${zeile('Eimer', los.buckets > 1 ? los.buckets : '')}
       ${zeile('Honig insgesamt', los.amountKg ? esc(kgZahl(los.amountKg)) + ' kg' : '')}
       ${zeile('Wassergehalt', los.waterPct ? zahlText(los.waterPct, 1) + ' %' : '')}
+      ${zeile('Melitherm', haken(los.melitherm) + ' eingesetzt')}
+      ${zeile('Erwärmt', haken(los.warmed) + ' ' + (los.warmed ? esc(waermeText(los)) : 'ja'))}
       ${zeile('Abgefüllt am', tage.map(fmtDate).join(', ') || 'unbekannt')}
       ${zeile('Abgefüllt', `${glaeserText(glaeser.length)}, ${kgText(gramm)}`)}
       ${zeile('Rest im Eimer', !nurTag && los.amountKg ? kgText(los.amountKg*1000-gramm) : '')}

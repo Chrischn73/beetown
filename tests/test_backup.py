@@ -22,6 +22,8 @@ JSON_WERTE = {
     ("reminders", "repeatWeekdays"): [1, 3],
     ("reminders", "autoRefs"): [{"colonyId": "c1", "name": "1", "stage": 2}],
 }
+# Nur 0 oder 1
+JA_NEIN = {("honey_products", "active"), ("honey_lots", "melitherm"), ("honey_lots", "warmed")}
 
 
 def _tabellen(con):
@@ -46,7 +48,7 @@ def _fuelle_alle_spalten(con):
                     wert = None  # Altspalte: Restore wandelt sie in "photos" um
                 elif (t, name) in JSON_WERTE:
                     wert = json.dumps(JSON_WERTE[(t, name)])
-                elif (t, name) == ("honey_products", "active"):
+                elif (t, name) in JA_NEIN:
                     wert = n  # wird beim Restore auf 0/1 normalisiert
                 elif name in ("id", "key"):
                     wert = f"{t[:6]}{n}"
