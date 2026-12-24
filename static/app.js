@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.73';
+const APP_VERSION = 'v2.9.74';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -4263,15 +4263,27 @@ function etikettOrte(settings) {
   try { const o = JSON.parse(settings.etikettOrte); if (o && typeof o === 'object') return o; } catch(_) {}
   return {};
 }
+/* Ausgleich für den Drucker in mm, negativ = links bzw. hoch. Auswahl statt Zahlenfeld,
+   weil die Zahlentastatur des iPhones kein Minus hat. */
+function etikettVersatz(settings) {
+  let v = {};
+  try { v = JSON.parse(settings.etikettVersatz) || {}; } catch(_) {}
+  const mm = (w) => Math.abs(w) <= 5 ? Math.round(w * 5) / 5 : 0;
+  return {rechts: mm(v.rechts), runter: mm(v.runter)};
+}
+function versatzOptionen(wert, minus, plus) {
+  return Array.from({length: 51}, (_, i) => (i - 25) / 5).map(mm =>
+    `<option value="${mm}" ${mm===wert?'selected':''}>${mm ? Math.abs(mm).toFixed(1).replace('.', ',') + ' mm ' + (mm < 0 ? minus : plus) : 'nicht verschieben'}</option>`).join('');
+}
 function etikettForm(los, settings) {
   if (!los.honeyType) return alert('Bitte beim Eimer zuerst die Honigsorte eintragen.');
   const gemerkt = etikettOrte(settings), zuletzt = gemerkt[los.honeyType];
   const orte = [...new Set([...ETIKETT_ORTE, ...Object.values(gemerkt)])];
   const mhd = [[12, '+ 1 Jahr'], [18, '+ 1,5 Jahre'], [24, '+ 2 Jahre']].map(([m, text]) => ({text, tag: plusMonate(todayInput(), m)}));
-  const iphone = istIPhone();
-  const pdfAdresse = (ort, tag) => {
+  const iphone = istIPhone(), versatz = etikettVersatz(settings);
+  const pdfAdresse = (ort, tag, rechts, runter) => {
     const z = etikettZeilen(los.honeyType, ort, tag);
-    return './api/etiketten.pdf?' + new URLSearchParams({z1: z[0], z2: z[1], z3: z[2]});
+    return './api/etiketten.pdf?' + new URLSearchParams({z1: z[0], z2: z[1], z3: z[2], rechts, runter});
   };
   /* Auf dem iPhone schon beim Auswählen laden: Das Teilen-Menü öffnet nur direkt nach dem Tippen */
   let geladen = {};
@@ -4290,18 +4302,25 @@ function etikettForm(los, settings) {
     <select class="inp" name="ort">${zuletzt?'':'<option value="">– bitte wählen –</option>'}${orte.map(o => `<option value="${esc(o)}" ${o===zuletzt?'selected':''}>${esc(o)}</option>`).join('')}<option value="*">Anderer Ort …</option></select>
     <input class="inp" name="ortNeu" type="text" maxlength="40" placeholder="Ort eingeben" style="margin-top:.4rem" hidden>
     <div class="card" style="margin-top:1rem;justify-content:center;text-align:center" id="etikett-vorschau"></div>
+    <label class="lbl">Druck verschieben, falls er nicht mittig sitzt</label>
+    <select class="inp" name="rechts" aria-label="Waagerecht verschieben">${versatzOptionen(versatz.rechts, 'nach links', 'nach rechts')}</select>
+    <select class="inp" name="runter" aria-label="Senkrecht verschieben" style="margin-top:.4rem">${versatzOptionen(versatz.runter, 'nach oben', 'nach unten')}</select>
     <p class="muted" style="font-size:.8rem">Ein Bogen A4 mit 135 Etiketten (32 × 10 mm). ${iphone ? 'Im Teilen-Menü „Drucken“ antippen.' : 'Beim Drucken „Tatsächliche Größe“ oder 100 % wählen.'}</p>`,
     async (data, close) => {
       const ort = (data.ort === '*' ? data.ortNeu : data.ort).trim();
       if (!ort) return alert('Bitte den Ort angeben.');
-      const url = pdfAdresse(ort, data.mhd);
+      const url = pdfAdresse(ort, data.mhd, data.rechts, data.runter);
       if (iphone) { if (!await etikettenTeilen(() => pdfLaden(url))) return; }
       else if (!window.open(url, '_blank')) return alert('Bitte Pop-ups erlauben, um zu drucken.');
       close();
-      if (ort === zuletzt) return;
-      const frisch = await apiGet('./api/settings');
-      settings.etikettOrte = JSON.stringify({...etikettOrte(frisch), [los.honeyType]: ort});
-      await api('POST', './api/settings', {etikettOrte: settings.etikettOrte});
+      const neu = {};
+      if (+data.rechts !== versatz.rechts || +data.runter !== versatz.runter)
+        neu.etikettVersatz = JSON.stringify({rechts: +data.rechts, runter: +data.runter});
+      if (ort !== zuletzt)
+        neu.etikettOrte = JSON.stringify({...etikettOrte(await apiGet('./api/settings')), [los.honeyType]: ort});
+      if (!Object.keys(neu).length) return;
+      await api('POST', './api/settings', neu);
+      Object.assign(settings, neu);
     });
   back.querySelector('#m-save').textContent = 'Etiketten öffnen';
   const feld = (n) => back.querySelector(`[name="${n}"]`);
@@ -4310,9 +4329,9 @@ function etikettForm(los, settings) {
     const ort = (feld('ort').value === '*' ? feld('ortNeu').value : feld('ort').value).trim();
     back.querySelector('#etikett-vorschau').innerHTML =
       `<div>${esc(etikettSorte(los.honeyType))}<br>${esc(ort || '…')} / Deutschland<br>MHD ${fmtDate(feld('mhd').value)}</div>`;
-    if (iphone && navigator.canShare && ort && feld('ort').value !== '*') pdfLaden(pdfAdresse(ort, feld('mhd').value));
+    if (iphone && navigator.canShare && ort && feld('ort').value !== '*') pdfLaden(pdfAdresse(ort, feld('mhd').value, feld('rechts').value, feld('runter').value));
   };
-  ['mhd', 'ort', 'ortNeu'].forEach(n => { feld(n).oninput = zeigen; });
+  ['mhd', 'ort', 'ortNeu', 'rechts', 'runter'].forEach(n => { feld(n).oninput = zeigen; });
   zeigen();
 }
 

@@ -596,7 +596,8 @@ ETIKETT_SPALTEN, ETIKETT_REIHEN = 5, 27
 ETIKETT_MITTE_MM, ETIKETT_OBEN_MM = 29.76, 18.43   # Mitte der ersten Spalte, Grundlinie der ersten Zeile
 ETIKETT_BREIT_MM, ETIKETT_HOCH_MM = 38.0, 10.0     # Abstand von Etikett zu Etikett
 ETIKETT_ZEILE_MM, ETIKETT_TEXT_MM = 2.84, 31.0     # Zeilenabstand, groesste Textbreite (Etikett: 32 mm)
-ETIKETT_PT = 7
+ETIKETT_PT = 6.5                                   # mit 7 pt blieb bei langen Orten nur 1 mm Rand
+ETIKETT_VERSATZ_MAX_MM = 5
 # Zeichenbreiten Helvetica in 1/1000 der Schriftgroesse, cp1252 ab Zeichen 32
 HELVETICA_BREITEN = (
     278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,
@@ -609,8 +610,11 @@ HELVETICA_BREITEN = (
     556,556,889,500,556,556,556,556,278,278,278,278,556,556,556,556,556,556,556,549,611,556,556,556,556,500,556,500,
 )
 
-def etiketten_pdf(zeilen):
-    """Ein A4-Bogen, auf jedem Etikett dieselben Zeilen, mittig. Zu lange Zeilen werden kleiner."""
+def etiketten_pdf(zeilen, rechts=0.0, runter=0.0):
+    """Ein A4-Bogen, auf jedem Etikett dieselben Zeilen, mittig. Zu lange Zeilen werden kleiner.
+    rechts/runter verschieben alles um so viele mm (Ausgleich fuer den Drucker), negativ = links/hoch."""
+    if not all(abs(v)<=ETIKETT_VERSATZ_MAX_MM for v in (rechts,runter)):   # lehnt auch NaN ab
+        raise ValueError(f"Verschieben geht nur bis {ETIKETT_VERSATZ_MAX_MM} mm")
     pt=72/25.4
     inhalt=["BT"]
     for n,text in enumerate(zeilen):
@@ -621,9 +625,9 @@ def etiketten_pdf(zeilen):
         groesse=min(ETIKETT_PT, ETIKETT_TEXT_MM*pt/breite) if breite else ETIKETT_PT
         inhalt.append(f"/F1 {groesse:.2f} Tf")
         for reihe in range(ETIKETT_REIHEN):
-            y=(297-ETIKETT_OBEN_MM-reihe*ETIKETT_HOCH_MM-n*ETIKETT_ZEILE_MM)*pt
+            y=(297-ETIKETT_OBEN_MM-runter-reihe*ETIKETT_HOCH_MM-n*ETIKETT_ZEILE_MM)*pt
             for spalte in range(ETIKETT_SPALTEN):
-                x=(ETIKETT_MITTE_MM+spalte*ETIKETT_BREIT_MM)*pt-breite*groesse/2
+                x=(ETIKETT_MITTE_MM+rechts+spalte*ETIKETT_BREIT_MM)*pt-breite*groesse/2
                 inhalt.append(f"1 0 0 1 {x:.2f} {y:.2f} Tm <{roh.hex()}> Tj")
     inhalt.append("ET")
     strom="\n".join(inhalt).encode()
@@ -1482,7 +1486,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/etiketten.pdf":
                 zeilen=[(q.get(k) or [""])[0].strip() for k in ("z1","z2","z3")]
                 if not all(zeilen) or max(map(len,zeilen))>60: return self._err(400,"Sorte, Ort und MHD angeben")
-                try: pdf=etiketten_pdf(zeilen)
+                try: pdf=etiketten_pdf(zeilen,*(float((q.get(k) or ["0"])[0]) for k in ("rechts","runter")))
                 except ValueError as e: return self._err(400,str(e))
                 self.send_response(200)
                 self.send_header("Content-Type","application/pdf")
