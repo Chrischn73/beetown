@@ -556,6 +556,7 @@ SCHEMA = {
         Sp("id"), Sp("lot"), Sp("honeyType"), Sp("date"), Sp("amountKg", "REAL", "0", "float", 0),
         _int("buckets", 1), Sp("notes"), Sp("status", sql_default="'active'", std="active"), Sp("createdAt"),
         Sp("fillDay"),  # Tag (JJJJ-MM-TT), an dem der Abfueller den Eimer anbietet (seit v2.9.68)
+        Sp("waterPct", "REAL", "0", "float", 0),  # Wassergehalt in %, 0 = nicht gemessen (seit v2.9.77)
         Sp("cleaning"),  # Reinigung je Abfuelltag als JSON-Text, baut und liest nur app.js (seit v2.9.70)
     ],
     "honey_fillings": [

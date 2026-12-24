@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.76';
+const APP_VERSION = 'v2.9.77';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -3985,6 +3985,14 @@ function sorteForm(existing, onSaved) {
     } : null);
 }
 
+/* Wassergehalt in % mit einer Nachkommastelle. Leer = 0 = nicht gemessen, NaN = Tippfehler */
+function wasserLesen(text) {
+  if (!text.trim()) return 0;
+  const n = Math.round(parseDecimal(text.replace('%', '')) * 10) / 10;
+  return n >= 10 && n <= 30 ? n : NaN;
+}
+/* Honigverordnung, Anlage 2 */
+const wasserHinweis = (n) => n > 20 ? 'Über 20 %: laut Honigverordnung zu viel für Honig (Heidehonig bis 23 %).' : '';
 function losForm(existing, settings, onSaved, onDeleted) {
   let sorten = honigSorten(settings);
   const optionen = (gewaehlt) => {
@@ -4003,6 +4011,9 @@ function losForm(existing, settings, onSaved, onDeleted) {
     <input class="inp" name="lot" type="text" maxlength="23" autocomplete="off" value="${esc(existing?.lot||'')}">
     <label class="lbl">Honig insgesamt (kg)</label>
     <input class="inp" name="amountKg" type="text" inputmode="decimal" placeholder="z. B. 25" value="${existing?.amountKg ? esc(kgZahl(existing.amountKg)) : ''}">
+    <label class="lbl">Wassergehalt (%, optional)</label>
+    <input class="inp" name="waterPct" type="text" inputmode="decimal" placeholder="z. B. 16,8" value="${existing?.waterPct ? zahlText(existing.waterPct, 1) : ''}">
+    <p class="msg err" id="los-wasser" style="margin:.4rem 0 0" hidden></p>
     <label class="lbl">Anzahl Eimer mit diesem Aufkleber</label>
     <input class="inp" name="buckets" type="number" min="1" step="1" value="${existing?.buckets||1}">
     <label class="lbl">Notizen (optional)</label>
@@ -4011,7 +4022,9 @@ function losForm(existing, settings, onSaved, onDeleted) {
     async (data, close, neu) => {
       const menge = data.amountKg.trim() ? parseDecimal(data.amountKg) : 0;
       if (!(menge >= 0)) return alert('Bitte die Menge als Zahl eingeben.');
-      const werte = {...data, amountKg: menge, buckets: Math.max(1, parseInt(data.buckets) || 1)};
+      const wasser = wasserLesen(data.waterPct);
+      if (isNaN(wasser)) return alert('Bitte den Wassergehalt als Zahl zwischen 10 und 30 eingeben, z. B. 16,8.');
+      const werte = {...data, amountKg: menge, waterPct: wasser, buckets: Math.max(1, parseInt(data.buckets) || 1)};
       if (existing) await api('PUT', './api/honey_lots/' + existing.id, {...werte, status: document.getElementById('los-fertig').checked ? 'done' : 'active'});
       else await api('POST', './api/honey_lots', {...werte, neueId: neu});
       close();
@@ -4024,6 +4037,13 @@ function losForm(existing, settings, onSaved, onDeleted) {
       onDeleted();
     } : null);
   const feld = (n) => back.querySelector(`[name="${n}"]`);
+  const wasserZeigen = () => {
+    const el = back.querySelector('#los-wasser');
+    el.textContent = wasserHinweis(wasserLesen(feld('waterPct').value));
+    el.hidden = !el.textContent;
+  };
+  feld('waterPct').oninput = wasserZeigen;
+  wasserZeigen();
   /* Vorschlag nachführen, solange die Losnummer nicht von Hand geändert wurde */
   let vorschlag = existing ? null : '';
   const nachfuehren = () => {
@@ -4173,7 +4193,7 @@ async function renderAbfuellLos() {
           <div style="font-weight:600;margin-bottom:.3rem">${esc(los.honeyType||'ohne Sorte')}${los.status==='done'?' <span class="muted" style="font-size:.75rem">· abgeschlossen</span>':''}</div>
           <button class="btn btn-ghost btn-sm" id="btn-edit-los" style="margin:0;width:auto;padding:.3rem .6rem">✏️ Bearbeiten</button>
         </div>
-        <div class="muted" style="font-size:.85rem">${los.date?'Eimer vom '+fmtDate(los.date):'ohne Datum'}${los.buckets>1?` · ${los.buckets} Eimer`:''}${los.amountKg?` · ${esc(kgZahl(los.amountKg))} kg`:''}</div>
+        <div class="muted" style="font-size:.85rem">${los.date?'Eimer vom '+fmtDate(los.date):'ohne Datum'}${los.buckets>1?` · ${los.buckets} Eimer`:''}${los.amountKg?` · ${esc(kgZahl(los.amountKg))} kg`:''}${los.waterPct?` · ${zahlText(los.waterPct, 1)} % Wasser`:''}</div>
         <div style="margin-top:.5rem">${glaeser.length ? `<strong>${glaeserText(glaeser.length)}, ${kgText(los.filledG)}</strong>${los.amountKg?` · Rest ${kgText(los.amountKg*1000-los.filledG)}`:''}` : 'Noch nicht abgefüllt.'}</div>
         ${summen.map(s => `<div class="muted" style="font-size:.85rem">${s.soll} g: ${s.anzahl} × · Ø ${fmtNum(Math.round(s.schnitt*10)/10)} g (${s.min}–${s.max} g)${s.unter?` · <strong>${s.unter} unter Soll</strong>`:''}</div>`).join('')}
         ${los.notes?`<div style="margin-top:.4rem;white-space:pre-wrap;font-size:.85rem">${esc(los.notes)}</div>`:''}
@@ -4471,6 +4491,7 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
       ${zeile('Datum auf dem Eimer', los.date ? fmtDate(los.date) : '')}
       ${zeile('Eimer', los.buckets > 1 ? los.buckets : '')}
       ${zeile('Honig insgesamt', los.amountKg ? esc(kgZahl(los.amountKg)) + ' kg' : '')}
+      ${zeile('Wassergehalt', los.waterPct ? zahlText(los.waterPct, 1) + ' %' : '')}
       ${zeile('Abgefüllt am', tage.map(fmtDate).join(', ') || 'unbekannt')}
       ${zeile('Abgefüllt', `${glaeserText(glaeser.length)}, ${kgText(gramm)}`)}
       ${zeile('Rest im Eimer', !nurTag && los.amountKg ? kgText(los.amountKg*1000-gramm) : '')}
