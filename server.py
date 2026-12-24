@@ -558,7 +558,8 @@ SCHEMA = {
         Sp("fillDay"),  # Tag (JJJJ-MM-TT), an dem der Abfueller den Eimer anbietet (seit v2.9.68)
         Sp("waterPct", "REAL", "0", "float", 0),  # Wassergehalt in %, 0 = nicht gemessen (seit v2.9.77)
         Sp("melitherm", "INTEGER", "0", "bool", False), Sp("warmed", "INTEGER", "0", "bool", False),
-        Sp("warmTempC", "REAL", "0", "float", 0), Sp("warmMethod"),  # nur mit warmed gesetzt
+        Sp("warmTempC", "REAL", "0", "float", 0), Sp("warmMethod"),  # beide nur v2.9.77, seitdem warming
+        Sp("warming"),  # Erwaermung je Methode als JSON-Text, baut und liest nur app.js (seit v2.9.78)
         Sp("cleaning"),  # Reinigung je Abfuelltag als JSON-Text, baut und liest nur app.js (seit v2.9.70)
     ],
     "honey_fillings": [

@@ -57,22 +57,11 @@ def test_melitherm_und_erwaermung_speichern_und_backup(app):
 
 
 @braucht_node
-def test_angaben_zum_erwaermen():
-    def lesen(*a):
-        return _js(["parseDecimal", "waermeLesen"], "return waermeLesen(%s,%r,%r)" % (str(a[0]).lower(), *a[1:]))
-    assert lesen(True, "38,5 °C", "Wasserbad") == {"warmed": True, "warmTempC": 38.5, "warmMethod": "Wasserbad"}
-    # Haken wieder entfernt: Reste im verborgenen Feld nicht speichern
-    assert lesen(False, "38", "Wasserbad") == {"warmed": False, "warmTempC": 0, "warmMethod": ""}
-    for grad, womit in (("", "Wasserbad"), ("380", "Wasserbad"), ("abc", "Wasserbad"), ("38", "")):
-        assert lesen(True, grad, womit).startswith("Bitte"), grad
-
-
-@braucht_node
 def test_protokoll_melitherm_und_erwaermung():
     def zeilen(los):
-        html = _js(BAUSTEINE + ["waermeText"], HILFEN + f"return abfuellDruckHTML({los},[],false,'')")
+        html = _js(BAUSTEINE + ["waermeListe", "waermeText"], HILFEN + f"return abfuellDruckHTML({los},[],false,'')")
         return [re.sub("<.*?>", "", re.search(f"<th>{t}</th><td>(.*?)</td>", html)[1]) for t in ("Melitherm", "Erwärmt")]
-    assert zeilen("{lot:'ST 1',melitherm:1,warmed:1,warmTempC:38.5,warmMethod:'Wärmeschrank'}") == ["✓ eingesetzt", "✓ 38,5 °C, Wärmeschrank"]
+    assert zeilen("{lot:'ST 1',melitherm:1,warmed:1,warmTempC:38.5,warmMethod:'Wärmeschrank'}") == ["✓ eingesetzt", "✓ Wärmeschrank: 38,5 °C"]
     assert zeilen("{lot:'ST 1'}") == [" eingesetzt", " ja"]          # leeres Kaestchen, auf Papier ankreuzbar
 
 
