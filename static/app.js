@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.75';
+const APP_VERSION = 'v2.9.76';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -1769,12 +1769,43 @@ function setHeader(title,showBack){
   dateEl.style.display='';
 }
 
+const BEETOWN_LOGO = `<svg class="brand-bee" viewBox="0 0 120 120" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <polygon points="60,6 108,33 108,87 60,114 12,87 12,33" fill="var(--honey,#f5a623)" opacity="0.18"/>
+  <polygon points="60,6 108,33 108,87 60,114 12,87 12,33" fill="none" stroke="var(--honey,#f5a623)" stroke-width="4"/>
+  <ellipse cx="60" cy="62" rx="16" ry="22" fill="#f5c518"/>
+  <rect x="44" y="56" width="32" height="5" rx="2" fill="#333" opacity="0.7"/>
+  <rect x="44" y="65" width="32" height="5" rx="2" fill="#333" opacity="0.7"/>
+  <rect x="44" y="74" width="32" height="5" rx="2" fill="#333" opacity="0.7"/>
+  <ellipse cx="42" cy="50" rx="13" ry="7" fill="rgba(150,210,255,0.75)" transform="rotate(-30 42 50)"/>
+  <ellipse cx="78" cy="50" rx="13" ry="7" fill="rgba(150,210,255,0.75)" transform="rotate(30 78 50)"/>
+  <circle cx="60" cy="40" r="10" fill="#f5c518"/>
+  <circle cx="56" cy="38" r="2" fill="#333"/>
+  <circle cx="64" cy="38" r="2" fill="#333"/>
+  <line x1="56" y1="30" x2="50" y2="22" stroke="#333" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="50" cy="21" r="2.5" fill="#333"/>
+  <line x1="64" y1="30" x2="70" y2="22" stroke="#333" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="70" cy="21" r="2.5" fill="#333"/>
+</svg>`;
+
 /* ---------- Betriebsname ---------- */
 /* Liegt seit v2.9.63 in den Server-Einstellungen (gilt fuer alle Geraete). Frueher nur im
    Browser gespeichert - dieser Wert gilt weiter, bis in den Einstellungen gespeichert wird. */
 function getApiaryName() {
   if (window._betriebsname != null) return window._betriebsname;
   try { return localStorage.getItem('beecheck-apiary-name') || ''; } catch(_){ return ''; }
+}
+
+const BETRIEB_FELDER = [['betrieb-inhaber','betriebInhaber'], ['betrieb-adresse','betriebAdresse'], ['betrieb-registernummer','betriebRegisternummer']];
+/* Kopf für Ausdrucke: BeeTown-Logo, darunter die Angaben zum Betrieb. Leere Felder fallen weg. */
+const IMKEREI_CSS = `
+      .imkerei{margin-bottom:.35cm;line-height:1.35;overflow-wrap:break-word}
+      .imkerei .marke{display:flex;align-items:center;gap:.2cm;font-size:15px;font-weight:700;margin-bottom:.15cm}
+      .imkerei .marke small{font-size:10px} .imkerei svg{width:1.1cm;height:1.1cm;flex:none}`;
+function imkereiKopf(settings) {
+  const s = (key) => (settings[key] || '').trim();
+  return `<div class="imkerei"><div class="marke">${BEETOWN_LOGO}<span>BeeTown <small>Imker-App</small></span></div>${[
+    getApiaryName() && `<strong>${esc(getApiaryName())}</strong>`, esc(s('betriebInhaber')), esc(s('betriebAdresse')).replace(/\n/g, '<br>'),
+    s('betriebRegisternummer') && 'Registernummer: ' + esc(s('betriebRegisternummer'))].filter(Boolean).join('<br>')}</div>`;
 }
 
 /* Logo und Server-Hinweise der Startseite. Nebensache: Haengt eine der Abfragen, erscheint die
@@ -1868,23 +1899,7 @@ async function renderApiaries() {
     ${updateNoticeHTML}
     ${usbWarningHTML}
     <div class="brand">
-      <svg class="brand-bee" viewBox="0 0 120 120" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-        <polygon points="60,6 108,33 108,87 60,114 12,87 12,33" fill="var(--honey,#f5a623)" opacity="0.18"/>
-        <polygon points="60,6 108,33 108,87 60,114 12,87 12,33" fill="none" stroke="var(--honey,#f5a623)" stroke-width="4"/>
-        <ellipse cx="60" cy="62" rx="16" ry="22" fill="#f5c518"/>
-        <rect x="44" y="56" width="32" height="5" rx="2" fill="#333" opacity="0.7"/>
-        <rect x="44" y="65" width="32" height="5" rx="2" fill="#333" opacity="0.7"/>
-        <rect x="44" y="74" width="32" height="5" rx="2" fill="#333" opacity="0.7"/>
-        <ellipse cx="42" cy="50" rx="13" ry="7" fill="rgba(150,210,255,0.75)" transform="rotate(-30 42 50)"/>
-        <ellipse cx="78" cy="50" rx="13" ry="7" fill="rgba(150,210,255,0.75)" transform="rotate(30 78 50)"/>
-        <circle cx="60" cy="40" r="10" fill="#f5c518"/>
-        <circle cx="56" cy="38" r="2" fill="#333"/>
-        <circle cx="64" cy="38" r="2" fill="#333"/>
-        <line x1="56" y1="30" x2="50" y2="22" stroke="#333" stroke-width="2" stroke-linecap="round"/>
-        <circle cx="50" cy="21" r="2.5" fill="#333"/>
-        <line x1="64" y1="30" x2="70" y2="22" stroke="#333" stroke-width="2" stroke-linecap="round"/>
-        <circle cx="70" cy="21" r="2.5" fill="#333"/>
-      </svg>
+      ${BEETOWN_LOGO}
       <div class="brand-text-col">
         <span class="name">BeeTown <span class="name-sub">Imker-App</span></span>
         ${apiaryName ? `<span class="apiary-name-tag">${esc(apiaryName)}</span>` : ''}
@@ -4190,8 +4205,8 @@ async function renderAbfuellLos() {
     finally { haken.forEach(h => { h.disabled = false; }); }
   }; });
   const druck = document.getElementById('btn-print-los');
-  if (druck) druck.onclick = () => printAbfuellung(los, glaeser);
-  app.querySelectorAll('[data-druck]').forEach(b => { b.onclick = () => printAbfuellung(los, tage[+b.dataset.druck].glaeser, true); });
+  if (druck) druck.onclick = () => printAbfuellung(los, glaeser, false, settings);
+  app.querySelectorAll('[data-druck]').forEach(b => { b.onclick = () => printAbfuellung(los, tage[+b.dataset.druck].glaeser, true, settings); });
   app.querySelectorAll('[data-umbuchen]').forEach(b => { b.onclick = () => {
     const l = tage[+b.dataset.umbuchen].glaeser;
     openModal('Anderem Eimer zuordnen', `
@@ -4271,6 +4286,58 @@ function etikettVersatz(settings) {
   const mm = (w) => Math.abs(w) <= 5 ? Math.round(w * 5) / 5 : 0;
   return {rechts: mm(v.rechts), runter: mm(v.runter)};
 }
+/* Schriftgröße in Schritten von 0,1 pt. 6,5 pt ist Standard und Minimum, siehe ETIKETT_PT in server.py */
+function etikettPt(settings) {
+  const pt = Math.round(settings.etikettPt * 10) / 10;
+  return pt >= 6.5 && pt <= 8 ? pt : 6.5;
+}
+const ptOptionen = (wert) => Array.from({length: 16}, (_, i) => (65 + i) / 10).map(pt =>
+  `<option value="${pt}" ${pt===wert?'selected':''}>${zahlText(pt, 1)} pt${pt===6.5?' (Standard)':''}</option>`).join('');
+const zahlText = (n, stellen) => n.toFixed(stellen).replace('.', ',');
+/* LMIV Art. 13: x-Höhe mindestens 1,2 mm (Abs. 2), bei Packungen unter 80 cm² 0,9 mm (Abs. 3) */
+const LMIV_X_MM = 1.2, LMIV_X_KLEIN_MM = .9;
+const xUrteil = (mm) => mm >= LMIV_X_MM ? 'erfüllt' : mm >= LMIV_X_KLEIN_MM ? 'nur bei Packungen unter 80 cm² erfüllt' : 'nicht erfüllt';
+/* Nachweis zum Ausdrucken; zeilen = Antwort von /api/etiketten_groesse */
+function etikettNachweisHTML(zeilen, kopf) {
+  const kleinste = zeilen.reduce((a, z) => z.xMm < a.xMm ? z : a);
+  const regeln = `
+      body{font-family:Arial,sans-serif;margin:0;color:#000;font-size:14px;line-height:1.4}
+      h1{font-size:21px;margin:.5cm 0 .1cm} h2{font-size:16px;margin:.6cm 0 .1cm} p{margin:.15cm 0}
+      table{border-collapse:collapse;margin:.2cm 0} td,th{border:1px solid #888;padding:4px 8px;text-align:left}
+      .k{font-size:12px;color:#444} .fazit{border:2px solid #000;padding:8px 12px;font-weight:700;page-break-inside:avoid}${IMKEREI_CSS}`;
+  return `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Nachweis Schriftgröße Honigetikett</title>
+    <style>
+      @page{margin:1.5cm}
+      ${regeln}
+      @media screen{body{margin:1.5cm}}
+      ${istIPhone() ? `@media print{${dreiViertel(regeln)}}` : ''}
+    </style></head><body>
+    ${kopf}
+    <h1>Nachweis der Schriftgröße – Honigetikett</h1>
+    <p class="k">Stand: ${fmtDate(todayInput())} · Zusatzetikett 32 × 10 mm mit Bezeichnung, Herkunft und Mindesthaltbarkeitsdatum</p>
+    <h2>1. Vorschrift</h2>
+    <p>Nach Artikel 13 Absatz 2 der Verordnung (EU) Nr. 1169/2011 (Lebensmittelinformationsverordnung, LMIV) müssen die Pflichtangaben
+    nach Artikel 9 Absatz 1 eine <strong>x-Höhe von mindestens 1,2 mm</strong> haben. Ist die größte Oberfläche der Verpackung kleiner als
+    80 cm², genügen nach Artikel 13 Absatz 3 0,9 mm. Die x-Höhe ist die Höhe des Kleinbuchstabens „x“ (Anhang IV), nicht die Schriftgröße in Punkt.</p>
+    <p>Pflichtangaben auf diesem Etikett: Bezeichnung (Artikel 9 Absatz 1 Buchstabe a LMIV), Ursprungsland (§ 3 Absatz 4 Honigverordnung)
+    und Mindesthaltbarkeitsdatum (Artikel 9 Absatz 1 Buchstabe f LMIV).</p>
+    <h2>2. Schrift</h2>
+    <p>Das Etikett ist in <strong>Liberation Sans Regular</strong> 2.1.5 gesetzt. Die Schrift ist in die Druckdatei eingebettet, es wird also keine Ersatzschrift
+    verwendet. Ihre x-Höhe beträgt laut Schriftdatei (OS/2-Tabelle, Feld sxHeight) 1082 von 2048 Einheiten, also 0,528 der Schriftgröße.
+    Lizenz: SIL Open Font License 1.1, freie Nutzung erlaubt.</p>
+    <h2>3. Berechnung</h2>
+    <p>x-Höhe = Schriftgröße × 25,4 mm / 72 × 1082 / 2048</p>
+    <table><tr><th>Zeile auf dem Etikett</th><th>Schriftgröße</th><th>x-Höhe</th><th>mindestens 1,2 mm</th></tr>
+    ${zeilen.map(z => `<tr><td>${esc(z.text)}</td><td>${zahlText(z.pt, 2)} pt</td><td>${zahlText(z.xMm, 3)} mm</td><td>${xUrteil(z.xMm)}</td></tr>`).join('')}</table>
+    <h2>4. Ergebnis</h2>
+    <p class="fazit">Kleinste x-Höhe: ${zahlText(kleinste.xMm, 3)} mm. Anforderung von 1,2 mm: ${xUrteil(kleinste.xMm)}.</p>
+    <p class="k">Der Nachweis ist berechnet und gilt für den Druck in Originalgröße (100 %). Drucker können leicht abweichen, im Zweifel am Ausdruck nachmessen.
+    Er gilt nur für die Angaben auf diesem Etikett, nicht für weitere Etiketten auf dem Glas.</p>
+    <p class="k">Quellen: Verordnung (EU) Nr. 1169/2011, eur-lex.europa.eu, CELEX 32011R1169 · Honigverordnung, gesetze-im-internet.de/honigv_2004 ·
+    Schrift: github.com/liberationfonts/liberation-fonts</p>
+    ${DRUCK_FUSS}
+    </body></html>`;
+}
 function versatzOptionen(wert, minus, plus) {
   return Array.from({length: 51}, (_, i) => (i - 25) / 5).map(mm =>
     `<option value="${mm}" ${mm===wert?'selected':''}>${mm ? Math.abs(mm).toFixed(1).replace('.', ',') + ' mm ' + (mm < 0 ? minus : plus) : 'nicht verschieben'}</option>`).join('');
@@ -4280,10 +4347,10 @@ function etikettForm(los, settings) {
   const gemerkt = etikettOrte(settings), zuletzt = gemerkt[los.honeyType];
   const orte = [...new Set([...ETIKETT_ORTE, ...Object.values(gemerkt)])];
   const mhd = [[12, '+ 1 Jahr'], [18, '+ 1,5 Jahre'], [24, '+ 2 Jahre']].map(([m, text]) => ({text, tag: plusMonate(todayInput(), m)}));
-  const iphone = istIPhone(), versatz = etikettVersatz(settings);
-  const pdfAdresse = (ort, tag, rechts, runter) => {
+  const iphone = istIPhone(), versatz = etikettVersatz(settings), schrift = etikettPt(settings);
+  const pdfAdresse = (ort, tag, rechts, runter, pt, was = 'etiketten.pdf') => {
     const z = etikettZeilen(los.honeyType, ort, tag);
-    return './api/etiketten.pdf?' + new URLSearchParams({z1: z[0], z2: z[1], z3: z[2], rechts, runter});
+    return `./api/${was}?` + new URLSearchParams({z1: z[0], z2: z[1], z3: z[2], rechts, runter, pt});
   };
   /* Auf dem iPhone schon beim Auswählen laden: Das Teilen-Menü öffnet nur direkt nach dem Tippen */
   let geladen = {};
@@ -4302,6 +4369,10 @@ function etikettForm(los, settings) {
     <select class="inp" name="ort">${zuletzt?'':'<option value="">– bitte wählen –</option>'}${orte.map(o => `<option value="${esc(o)}" ${o===zuletzt?'selected':''}>${esc(o)}</option>`).join('')}<option value="*">Anderer Ort …</option></select>
     <input class="inp" name="ortNeu" type="text" maxlength="40" placeholder="Ort eingeben" style="margin-top:.4rem" hidden>
     <div class="card" style="margin-top:1rem;justify-content:center;text-align:center" id="etikett-vorschau"></div>
+    <label class="lbl">Schriftgröße</label>
+    <select class="inp" name="pt">${ptOptionen(schrift)}</select>
+    <p class="muted" style="font-size:.8rem;margin:.3rem 0" id="etikett-xhoehe"></p>
+    <button type="button" class="btn btn-ghost btn-sm" id="etikett-nachweis" disabled>Nachweis der Schriftgröße drucken</button>
     <label class="lbl">Druck verschieben, falls er nicht mittig sitzt</label>
     <select class="inp" name="rechts" aria-label="Waagerecht verschieben">${versatzOptionen(versatz.rechts, 'nach links', 'nach rechts')}</select>
     <select class="inp" name="runter" aria-label="Senkrecht verschieben" style="margin-top:.4rem">${versatzOptionen(versatz.runter, 'nach oben', 'nach unten')}</select>
@@ -4309,13 +4380,14 @@ function etikettForm(los, settings) {
     async (data, close) => {
       const ort = (data.ort === '*' ? data.ortNeu : data.ort).trim();
       if (!ort) return alert('Bitte den Ort angeben.');
-      const url = pdfAdresse(ort, data.mhd, data.rechts, data.runter);
+      const url = pdfAdresse(ort, data.mhd, data.rechts, data.runter, data.pt);
       if (iphone) { if (!await etikettenTeilen(() => pdfLaden(url))) return; }
       else if (!window.open(url, '_blank')) return alert('Bitte Pop-ups erlauben, um zu drucken.');
       close();
       const neu = {};
       if (+data.rechts !== versatz.rechts || +data.runter !== versatz.runter)
         neu.etikettVersatz = JSON.stringify({rechts: +data.rechts, runter: +data.runter});
+      if (+data.pt !== schrift) neu.etikettPt = data.pt;
       if (ort !== zuletzt)
         neu.etikettOrte = JSON.stringify({...etikettOrte(await apiGet('./api/settings')), [los.honeyType]: ort});
       if (!Object.keys(neu).length) return;
@@ -4324,21 +4396,39 @@ function etikettForm(los, settings) {
     });
   back.querySelector('#m-save').textContent = 'Etiketten öffnen';
   const feld = (n) => back.querySelector(`[name="${n}"]`);
+  /* Erst mit den Größen vom Server drucken: Zu lange Zeilen setzt er kleiner als eingestellt */
+  let groessenUrl = '', groessen = null;
+  const nachweis = back.querySelector('#etikett-nachweis'), hinweis = back.querySelector('#etikett-xhoehe');
+  nachweis.onclick = () => druckeSeite(etikettNachweisHTML(groessen, imkereiKopf(settings)));
+  const groessenLaden = async (url) => {
+    groessenUrl = url; nachweis.disabled = true; hinweis.textContent = '';
+    if (!url) return;
+    let text;
+    try {
+      const zeilen = await apiGet(url);
+      if (url !== groessenUrl) return;             /* inzwischen etwas anderes gewählt */
+      groessen = zeilen; nachweis.disabled = false;
+      const z = zeilen.reduce((a, b) => b.xMm < a.xMm ? b : a);
+      text = `Kleinste x-Höhe ${zahlText(z.xMm, 2)} mm (Vorschrift 1,2 mm: ${xUrteil(z.xMm)}).${z.pt < +feld('pt').value ? ` „${z.text}“ ist zu lang und wird mit ${zahlText(z.pt, 2)} pt gedruckt.` : ''}`;
+    } catch(e) { text = 'Schriftgröße nicht geprüft: ' + e.message; }
+    if (url === groessenUrl) hinweis.textContent = text;
+  };
   const zeigen = () => {
     feld('ortNeu').hidden = feld('ort').value !== '*';
     const ort = (feld('ort').value === '*' ? feld('ortNeu').value : feld('ort').value).trim();
     back.querySelector('#etikett-vorschau').innerHTML =
       `<div>${esc(etikettSorte(los.honeyType))}<br>${esc(ort || '…')} / Deutschland<br>MHD ${fmtDate(feld('mhd').value)}</div>`;
-    if (iphone && navigator.canShare && ort && feld('ort').value !== '*') pdfLaden(pdfAdresse(ort, feld('mhd').value, feld('rechts').value, feld('runter').value));
+    if (iphone && navigator.canShare && ort && feld('ort').value !== '*') pdfLaden(pdfAdresse(ort, feld('mhd').value, feld('rechts').value, feld('runter').value, feld('pt').value));
+    groessenLaden(ort && pdfAdresse(ort, feld('mhd').value, 0, 0, feld('pt').value, 'etiketten_groesse'));
   };
-  ['mhd', 'ort', 'ortNeu', 'rechts', 'runter'].forEach(n => { feld(n).oninput = zeigen; });
+  ['mhd', 'ort', 'ortNeu', 'pt', 'rechts', 'runter'].forEach(n => { feld(n).oninput = zeigen; });
   zeigen();
 }
 
 /* Das iPhone druckt 1 CSS-Pixel als 1 Punkt: Aus 10,5 cm werden 14 cm (Ausdruck 24.12.2026).
    Mit drei Vierteln aller Maße kommt dieselbe Größe heraus wie am PC. */
 const dreiViertel = (css) => css.replace(/(\d+(?:\.\d+)?)(px|cm)\b/g, (_, n, einheit) => +(n * .75).toFixed(3) + einheit);
-function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
+function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
   const rein = reinigungLesen(los);
   /* Nicht abgehakt = leeres Kästchen, lässt sich auf dem Papier ankreuzen */
   const kasten = (tag, k) => `<td class="m"><span class="kasten">${(rein[tag]||[]).includes(k)?'✓':''}</span></td>`;
@@ -4362,7 +4452,7 @@ function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
       .m{text-align:center} table.rein{page-break-inside:avoid}
       .kasten{display:inline-block;width:12px;height:12px;border:1px solid #000;font-size:12px;line-height:12px;font-weight:700}
       .unterschrift{width:7cm;margin:2cm 0 0 auto;border-top:1px solid #000;padding-top:4px;text-align:center;page-break-inside:avoid}
-      .ende{page-break-inside:avoid}`;
+      .ende{page-break-inside:avoid}${IMKEREI_CSS}`;
   return `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Abfüllprotokoll ${esc(losName(los))}</title>
     <style>
       @page{margin:1.5cm}
@@ -4371,8 +4461,9 @@ function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
       ${istIPhone() ? `@media print{${dreiViertel(regeln)}}` : ''}
     </style></head><body>
     <div class="oben"><div>
+    ${kopf}
     <h1>Abfüllprotokoll</h1>
-    <div class="sub">${betrieb?esc(betrieb)+' · ':''}gedruckt am ${heute}</div>
+    <div class="sub">gedruckt am ${heute}</div>
     <table class="kopf">
       ${zeile('Losnummer', `<strong>${esc(losName(los))}</strong>`)}
       ${zeile('Angabe auf dem Glas', los.lot ? 'L ' + esc(los.lot) : '')}
@@ -4404,8 +4495,8 @@ function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
     ${DRUCK_FUSS}
     </body></html>`;
 }
-function printAbfuellung(los, glaeser, nurTag) {
-  druckeSeite(abfuellDruckHTML(los, glaeser, nurTag, getApiaryName()));
+function printAbfuellung(los, glaeser, nurTag, settings) {
+  druckeSeite(abfuellDruckHTML(los, glaeser, nurTag, imkereiKopf(settings)));
 }
 
 /* ---------- Honig-Rühren (cremig rühren) ---------- */
@@ -6856,9 +6947,16 @@ async function renderSettings() {
     </div>
 
     <div class="settings-group-label first">Betrieb</div>
-    ${settingsSection('betrieb','Name &amp; Logo',`
+    ${settingsSection('betrieb','Name, Adresse &amp; Logo',`
       <label class="lbl">Betriebsname (wird oben angezeigt)</label>
       <input class="inp" id="apiary-name-input" type="text" placeholder="z. B. Imkerei Mustermann" value="">
+      <label class="lbl" style="margin-top:1rem">Inhaber</label>
+      <input class="inp" id="betrieb-inhaber" type="text" maxlength="60" placeholder="z. B. Erika Mustermann">
+      <label class="lbl">Adresse</label>
+      <textarea class="inp" id="betrieb-adresse" rows="2" maxlength="150" placeholder="Straße und Hausnummer&#10;PLZ und Ort"></textarea>
+      <label class="lbl">Registernummer (Veterinäramt, 12 Stellen)</label>
+      <input class="inp" id="betrieb-registernummer" type="text" maxlength="30">
+      <p class="muted" style="font-size:.8rem">Inhaber, Adresse und Registernummer stehen nur auf Ausdrucken: Abfüllprotokoll und Nachweis der Schriftgröße.</p>
       <label class="lbl" style="margin-top:1rem">Betriebslogo</label>
       <div id="logo-preview-wrap" style="margin:.3rem 0;display:none">
         <img id="logo-preview" src="./api/logo" style="max-height:60px;max-width:200px;object-fit:contain"
@@ -7198,6 +7296,7 @@ async function renderSettings() {
 
   const nameInp = document.getElementById('apiary-name-input');
   if(nameInp) nameInp.value = getApiaryName();
+  for(const [id,key] of BETRIEB_FELDER) document.getElementById(id).value = einst[key] || '';
 
   $('#add-apiary').onclick=()=>apiaryForm(null,()=>renderSettings());
   document.querySelectorAll('[data-edit-apiary]').forEach(li=>{
@@ -7324,6 +7423,7 @@ async function renderSettings() {
   function collectSettingsPayload(){
     const payload={};
     payload.betriebsname=(document.getElementById('apiary-name-input')?.value||'').trim();
+    for(const [id,key] of BETRIEB_FELDER) payload[key]=(document.getElementById(id)?.value||'').trim();
     // Zucht-Einstellungen
     const sd=document.getElementById('schlupf-days')?.value;
     const ed=document.getElementById('eilage-days')?.value;

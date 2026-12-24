@@ -45,5 +45,5 @@ def test_jede_druckseite_hat_den_knopf():
     with open(os.path.join(PROJEKT, "static", "app.js"), encoding="utf-8") as f:
         js = f.read()
     assert js.count("window.open('', '_blank')") == 1     # nur in druckeSeite()
-    assert len(re.findall(r"^ +druckeSeite\(", js, re.M)) == 7
-    assert js.count("${DRUCK_FUSS}") == 7
+    assert len(re.findall(r"^ +druckeSeite\(", js, re.M)) == 7     # dazu der Nachweis (nachweis.onclick)
+    assert js.count("${DRUCK_FUSS}") == 8

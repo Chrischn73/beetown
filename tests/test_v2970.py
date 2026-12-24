@@ -10,7 +10,7 @@ from test_v2965 import _js, braucht_node
 from test_v2967 import _los
 
 ALLE = ["glaeserVor", "glaeserNach", "abfuellerVor", "abfuellerNach", "eimerVor", "eimerNach"]
-BAUSTEINE = ["reinigungLesen", "abfuellSummen", "abfuellTage", "abfuellDruckHTML", "REINIGUNG"]
+BAUSTEINE = ["reinigungLesen", "abfuellSummen", "abfuellTage", "abfuellDruckHTML", "REINIGUNG", "IMKEREI_CSS"]
 HILFEN = """for (const n of ['esc','losName','fmtNum','fmtDate','fmtDateTime','kgText','glaeserText','kgZahl']) globalThis[n]=x=>String(x&&x.lot||x);
 globalThis.DRUCK_FUSS=''; globalThis.istIPhone=()=>false;"""
 

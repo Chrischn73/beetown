@@ -3,7 +3,7 @@
 BeeTown – kleiner Server (nur Python-Standardbibliothek).
 """
 
-import os, re, json, sqlite3, secrets, mimetypes, hashlib, hmac, html, time, http.cookies, gzip
+import os, re, json, zlib, sqlite3, secrets, mimetypes, hashlib, hmac, html, time, http.cookies, gzip
 import shutil, socket, sys, tempfile, threading, traceback, unicodedata, zipfile
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -591,14 +591,17 @@ POST_CREATED_JETZT = {"scales", "trachten", "honey_harvests", "honey_stir_batche
 # ---------- Etiketten fuer Honigglaeser (PDF, seit v2.9.69) ----------
 # Bogen mit 5 x 27 Etiketten, Raster 38 x 10 mm, nach Christians LibreOffice-Vorlagen
 # (linux-etikettenvorlage_032x010-*.odt). PDF statt HTML, weil Browser beim Drucken Raender
-# und Massstab aendern. Helvetica kennt jedes PDF-Programm, deshalb ist keine Schrift noetig.
+# und Massstab aendern. Liberation Sans ist eingebettet (seit v2.9.76): Nur mit fester Schrift
+# stimmt der Nachweis der x-Hoehe (LMIV Art. 13), sonst nimmt jeder Drucker seine eigene.
 ETIKETT_SPALTEN, ETIKETT_REIHEN = 5, 27
 ETIKETT_MITTE_MM, ETIKETT_OBEN_MM = 29.76, 18.43   # Mitte der ersten Spalte, Grundlinie der ersten Zeile
 ETIKETT_BREIT_MM, ETIKETT_HOCH_MM = 38.0, 10.0     # Abstand von Etikett zu Etikett
 ETIKETT_ZEILE_MM, ETIKETT_TEXT_MM = 2.84, 31.0     # Zeilenabstand, groesste Textbreite (Etikett: 32 mm)
-ETIKETT_PT = 6.5                                   # mit 7 pt blieb bei langen Orten nur 1 mm Rand
+ETIKETT_PT, ETIKETT_PT_MAX = 6.5, 8.0              # kleiner als 6,5 pt unterschreitet 1,2 mm x-Hoehe
 ETIKETT_VERSATZ_MAX_MM = 5
-# Zeichenbreiten Helvetica in 1/1000 der Schriftgroesse, cp1252 ab Zeichen 32
+ETIKETT_SCHRIFT = os.path.join(STATIC_DIR, "schrift", "LiberationSans-Regular.ttf")
+ETIKETT_X_HOEHE = 1082/2048                        # Liberation Sans 2.1.5: sxHeight / unitsPerEm
+# Zeichenbreiten Helvetica = Liberation Sans in 1/1000 der Schriftgroesse, cp1252 ab Zeichen 32
 HELVETICA_BREITEN = (
     278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,
     584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,
@@ -610,7 +613,17 @@ HELVETICA_BREITEN = (
     556,556,889,500,556,556,556,556,278,278,278,278,556,556,556,556,556,556,556,549,611,556,556,556,556,500,556,500,
 )
 
-def etiketten_pdf(zeilen, rechts=0.0, runter=0.0):
+def etikett_groesse(text, pt):
+    """(Text als cp1252, Breite bei 1 pt in pt, Schriftgroesse). Zu lange Zeilen werden kleiner."""
+    if not ETIKETT_PT<=pt<=ETIKETT_PT_MAX:   # lehnt auch NaN ab
+        raise ValueError(f"Schriftgröße nur von {ETIKETT_PT} bis {ETIKETT_PT_MAX} pt")
+    try: roh=text.encode("cp1252")
+    except UnicodeEncodeError: raise ValueError(f"„{text}“ enthält Zeichen, die sich nicht drucken lassen")
+    if any(b<32 for b in roh): raise ValueError("Steuerzeichen sind nicht erlaubt")
+    breite=sum(HELVETICA_BREITEN[b-32] for b in roh)/1000
+    return roh,breite,round(min(pt, ETIKETT_TEXT_MM*72/25.4/breite) if breite else pt,2)
+
+def etiketten_pdf(zeilen, rechts=0.0, runter=0.0, schrift_pt=ETIKETT_PT):
     """Ein A4-Bogen, auf jedem Etikett dieselben Zeilen, mittig. Zu lange Zeilen werden kleiner.
     rechts/runter verschieben alles um so viele mm (Ausgleich fuer den Drucker), negativ = links/hoch."""
     if not all(abs(v)<=ETIKETT_VERSATZ_MAX_MM for v in (rechts,runter)):   # lehnt auch NaN ab
@@ -618,11 +631,7 @@ def etiketten_pdf(zeilen, rechts=0.0, runter=0.0):
     pt=72/25.4
     inhalt=["BT"]
     for n,text in enumerate(zeilen):
-        try: roh=text.encode("cp1252")
-        except UnicodeEncodeError: raise ValueError(f"„{text}“ enthält Zeichen, die sich nicht drucken lassen")
-        if any(b<32 for b in roh): raise ValueError("Steuerzeichen sind nicht erlaubt")
-        breite=sum(HELVETICA_BREITEN[b-32] for b in roh)/1000
-        groesse=min(ETIKETT_PT, ETIKETT_TEXT_MM*pt/breite) if breite else ETIKETT_PT
+        roh,breite,groesse=etikett_groesse(text,schrift_pt)
         inhalt.append(f"/F1 {groesse:.2f} Tf")
         for reihe in range(ETIKETT_REIHEN):
             y=(297-ETIKETT_OBEN_MM-runter-reihe*ETIKETT_HOCH_MM-n*ETIKETT_ZEILE_MM)*pt
@@ -631,18 +640,24 @@ def etiketten_pdf(zeilen, rechts=0.0, runter=0.0):
                 inhalt.append(f"1 0 0 1 {x:.2f} {y:.2f} Tm <{roh.hex()}> Tj")
     inhalt.append("ET")
     strom="\n".join(inhalt).encode()
+    with open(ETIKETT_SCHRIFT,"rb") as f: ttf=f.read()
+    gepackt=zlib.compress(ttf)
     objekte=[
         b"<</Type/Catalog/Pages 2 0 R/ViewerPreferences<</PrintScaling/None>>>>",
         b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
         b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595.28 841.89]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>",
-        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>",
-        b"<</Length %d>>\nstream\n%s\nendstream" % (len(strom),strom)]
+        b"<</Type/Font/Subtype/TrueType/BaseFont/LiberationSans/Encoding/WinAnsiEncoding/FirstChar 32/LastChar 255"
+        b"/Widths[%s]/FontDescriptor 6 0 R>>" % " ".join(map(str,HELVETICA_BREITEN)).encode(),
+        b"<</Length %d>>\nstream\n%s\nendstream" % (len(strom),strom),
+        b"<</Type/FontDescriptor/FontName/LiberationSans/Flags 32/FontBBox[-544 -303 1302 980]/ItalicAngle 0"
+        b"/Ascent 905/Descent -212/CapHeight 688/XHeight 528/StemV 80/FontFile2 7 0 R>>",
+        b"<</Length %d/Length1 %d/Filter/FlateDecode>>\nstream\n%s\nendstream" % (len(gepackt),len(ttf),gepackt)]
     pdf=b"%PDF-1.4\n"; stellen=[]
     for nr,o in enumerate(objekte,1):
         stellen.append(len(pdf)); pdf+=b"%d 0 obj\n%s\nendobj\n" % (nr,o)
     xref=len(pdf)
-    pdf+=b"xref\n0 6\n0000000000 65535 f \n"+b"".join(b"%010d 00000 n \n" % s for s in stellen)
-    return pdf+b"trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%EOF\n" % xref
+    pdf+=b"xref\n0 8\n0000000000 65535 f \n"+b"".join(b"%010d 00000 n \n" % s for s in stellen)
+    return pdf+b"trailer\n<</Size 8/Root 1 0 R>>\nstartxref\n%d\n%%EOF\n" % xref
 
 # Honigabfueller (HaniMandl, seit v2.9.67). Er meldet sich nicht mit dem
 # Zugangs-Passwort an, sondern mit einem eigenen Schluessel im Header
@@ -1483,10 +1498,15 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/honey_fillings":
                 return self._json(rows(con,"SELECT * FROM honey_fillings WHERE lot=? ORDER BY date,createdAt,nr",
                                        ((q.get("lot") or [""])[0],)))
-            if path=="/api/etiketten.pdf":
+            if path in ("/api/etiketten.pdf","/api/etiketten_groesse"):
                 zeilen=[(q.get(k) or [""])[0].strip() for k in ("z1","z2","z3")]
                 if not all(zeilen) or max(map(len,zeilen))>60: return self._err(400,"Sorte, Ort und MHD angeben")
-                try: pdf=etiketten_pdf(zeilen,*(float((q.get(k) or ["0"])[0]) for k in ("rechts","runter")))
+                try:
+                    schrift_pt=float((q.get("pt") or [ETIKETT_PT])[0])
+                    if path=="/api/etiketten_groesse":
+                        groessen=[etikett_groesse(z,schrift_pt)[2] for z in zeilen]
+                        return self._json([{"text":z,"pt":g,"xMm":g*25.4/72*ETIKETT_X_HOEHE} for z,g in zip(zeilen,groessen)])
+                    pdf=etiketten_pdf(zeilen,*(float((q.get(k) or ["0"])[0]) for k in ("rechts","runter")),schrift_pt)
                 except ValueError as e: return self._err(400,str(e))
                 self.send_response(200)
                 self.send_header("Content-Type","application/pdf")
