@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.74';
+const APP_VERSION = 'v2.9.75';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -4335,6 +4335,9 @@ function etikettForm(los, settings) {
   zeigen();
 }
 
+/* Das iPhone druckt 1 CSS-Pixel als 1 Punkt: Aus 10,5 cm werden 14 cm (Ausdruck 24.12.2026).
+   Mit drei Vierteln aller Maße kommt dieselbe Größe heraus wie am PC. */
+const dreiViertel = (css) => css.replace(/(\d+(?:\.\d+)?)(px|cm)\b/g, (_, n, einheit) => +(n * .75).toFixed(3) + einheit);
 function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
   const rein = reinigungLesen(los);
   /* Nicht abgehakt = leeres Kästchen, lässt sich auf dem Papier ankreuzen */
@@ -4344,25 +4347,28 @@ function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
   const tage = [...new Set(glaeser.map(g => (g.date||'').slice(0,10)).filter(Boolean))].sort();
   const zeile = (a, b) => b ? `<tr><th>${a}</th><td>${b}</td></tr>` : '';
   const zahl = (n) => fmtNum(Math.round(n*10)/10);
-  return `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Abfüllprotokoll ${esc(losName(los))}</title>
-    <style>
-      @page{margin:1.5cm}
+  const regeln = `
       body{font-family:Arial,sans-serif;margin:0;color:#000;font-size:11px}
-      @media screen{body{margin:1.5cm}}
       h1{font-size:18px;margin:0 0 .1cm 0} h2{font-size:13px;margin:.6cm 0 .2cm}
       .sub{color:#555;margin-bottom:.4cm}
       table{border-collapse:collapse;width:100%}
       th,td{border:1px solid #999;padding:3px 6px;text-align:left;vertical-align:top}
       th{background:#f0f0f0} .r{text-align:right}
-      .oben{display:flex;justify-content:space-between;gap:.4cm;page-break-inside:avoid} .oben>div:first-child{flex:1;min-width:0}
-      .kopf th{width:2.9cm} .kopf td{overflow-wrap:anywhere}
+      .oben{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.4cm;page-break-inside:avoid} .oben>div:first-child{flex:1 1 6cm}
+      .kopf th{width:2.9cm} .kopf td{overflow-wrap:break-word}
       /* Platz für den Zettel vom Eimer (9 × 9 cm), ringsum gut 7 mm für den Tesafilm */
       .zettel{flex:none;box-sizing:border-box;width:10.5cm;height:10.5cm;border:1px dashed #999;color:#999;display:flex;align-items:center;justify-content:center;text-align:center}
       tr{page-break-inside:avoid} thead{display:table-header-group}
       .m{text-align:center} table.rein{page-break-inside:avoid}
       .kasten{display:inline-block;width:12px;height:12px;border:1px solid #000;font-size:12px;line-height:12px;font-weight:700}
       .unterschrift{width:7cm;margin:2cm 0 0 auto;border-top:1px solid #000;padding-top:4px;text-align:center;page-break-inside:avoid}
-      .ende{page-break-inside:avoid}
+      .ende{page-break-inside:avoid}`;
+  return `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Abfüllprotokoll ${esc(losName(los))}</title>
+    <style>
+      @page{margin:1.5cm}
+      ${regeln}
+      @media screen{body{margin:1.5cm}}
+      ${istIPhone() ? `@media print{${dreiViertel(regeln)}}` : ''}
     </style></head><body>
     <div class="oben"><div>
     <h1>Abfüllprotokoll</h1>
