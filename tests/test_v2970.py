@@ -47,6 +47,7 @@ def test_migration_alter_bestand(app):
 def test_protokoll_zeigt_haken_je_tag_und_leere_kaesten():
     html = _druck(json.dumps({"2026-12-23": ALLE, "2026-12-24": ["abfuellerVor"]}), ["2026-12-23", "2026-12-24", "2026-12-24"])
     assert _kaesten(html) == {"2026-12-23": ["✓"] * 6, "2026-12-24": ["", "", "✓", "", "", ""]}
+    assert html.count('<div class="zettel">') == 1
     assert html.count("Datum, Unterschrift") == 1 and html.index("Alle Gläser") < html.index("Datum, Unterschrift")
 
 

@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.71';
+const APP_VERSION = 'v2.9.73';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -4241,32 +4241,23 @@ function plusMonate(iso, monate) {
   return new Date(Date.UTC(j, m - 1 + monate, Math.min(t, letzter))).toISOString().slice(0, 10);
 }
 const etikettZeilen = (sorte, ort, mhd) => [etikettSorte(sorte), ort + ' / Deutschland', 'MHD ' + mhd.split('-').reverse().join('.')];
-/* Das iPhone zeigt ein PDF nur an und bietet dort keinen Druck an. Deshalb bekommt es denselben
-   Bogen als Druckseite mit Knopf. Maße in mm wie ETIKETT_* in server.py. */
 const istIPhone = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
-function etikettDruckHTML(zeilen, breite) {
-  const texte = zeilen.map((z, n) => {
-    const groesse = Math.min(2.4694, 31 / breite(z)).toFixed(4);   /* 7 pt, höchstens 31 mm breit */
-    let s = '';
-    for (let reihe = 0; reihe < 27; reihe++) for (let spalte = 0; spalte < 5; spalte++)
-      s += `<text x="${(29.76 + spalte * 38).toFixed(2)}" y="${(18.43 + reihe * 10 + n * 2.84).toFixed(2)}" font-size="${groesse}">${esc(z)}</text>`;
-    return s;
-  }).join('');
-  return `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Etiketten</title>
-    <style>
-      @page{size:A4 portrait;margin:0}
-      html,body{margin:0;padding:0}
-      svg{display:block;width:210mm;height:296.9mm}
-    </style></head><body>
-    <svg viewBox="0 0 210 296.9" font-family="Helvetica,Arial,sans-serif" text-anchor="middle">${texte}</svg>
-    ${DRUCK_FUSS}
-    </body></html>`;
-}
-/* Textbreite bei Schriftgröße 1 */
-function textBreite(text) {
-  const c = document.createElement('canvas').getContext('2d');
-  c.font = '100px Helvetica, Arial, sans-serif';
-  return c.measureText(text).width / 100;
+/* Safari druckt Webseiten auf dem iPhone nie randlos, der Bogen säße verschoben (Probedruck 24.12.2026).
+   Deshalb geht dort das PDF ans Teilen-Menü, „Drucken“ steht darin. Teilen gibt es nur über https.
+   Liefert true, wenn geteilt wurde. */
+async function etikettenTeilen(holen) {
+  if (!navigator.canShare) {
+    alert('Etiketten druckt das iPhone nur genau, wenn BeeTown über https läuft. Bitte die Etiketten am PC drucken.');
+    return false;
+  }
+  const datei = new File([await holen()], 'Etiketten.pdf', {type: 'application/pdf'});
+  if (!navigator.canShare({files: [datei]})) { alert('Dieses Gerät kann das PDF nicht weitergeben. Bitte die Etiketten am PC drucken.'); return false; }
+  try { await navigator.share({files: [datei]}); return true; }
+  catch(e) {
+    if (e.name === 'NotAllowedError') alert('Das PDF ist jetzt fertig. Bitte noch einmal antippen.');   /* Laden dauerte zu lange nach dem Tippen */
+    else if (e.name !== 'AbortError') throw e;                                                          /* AbortError = Menü geschlossen */
+    return false;
+  }
 }
 function etikettOrte(settings) {
   try { const o = JSON.parse(settings.etikettOrte); if (o && typeof o === 'object') return o; } catch(_) {}
@@ -4277,6 +4268,21 @@ function etikettForm(los, settings) {
   const gemerkt = etikettOrte(settings), zuletzt = gemerkt[los.honeyType];
   const orte = [...new Set([...ETIKETT_ORTE, ...Object.values(gemerkt)])];
   const mhd = [[12, '+ 1 Jahr'], [18, '+ 1,5 Jahre'], [24, '+ 2 Jahre']].map(([m, text]) => ({text, tag: plusMonate(todayInput(), m)}));
+  const iphone = istIPhone();
+  const pdfAdresse = (ort, tag) => {
+    const z = etikettZeilen(los.honeyType, ort, tag);
+    return './api/etiketten.pdf?' + new URLSearchParams({z1: z[0], z2: z[1], z3: z[2]});
+  };
+  /* Auf dem iPhone schon beim Auswählen laden: Das Teilen-Menü öffnet nur direkt nach dem Tippen */
+  let geladen = {};
+  const pdfLaden = (url) => {
+    if (geladen.url !== url) {
+      const pdf = apiGet(url).then(r => r.blob());
+      geladen = {url, pdf};
+      pdf.catch(() => { if (geladen.pdf === pdf) geladen = {}; });
+    }
+    return geladen.pdf;
+  };
   const back = openModal('Etiketten drucken', `
     <label class="lbl">Mindestens haltbar bis</label>
     <select class="inp" name="mhd">${mhd.map((o, i) => `<option value="${o.tag}" ${i===2?'selected':''}>${fmtDate(o.tag)} (heute ${o.text})</option>`).join('')}</select>
@@ -4284,14 +4290,13 @@ function etikettForm(los, settings) {
     <select class="inp" name="ort">${zuletzt?'':'<option value="">– bitte wählen –</option>'}${orte.map(o => `<option value="${esc(o)}" ${o===zuletzt?'selected':''}>${esc(o)}</option>`).join('')}<option value="*">Anderer Ort …</option></select>
     <input class="inp" name="ortNeu" type="text" maxlength="40" placeholder="Ort eingeben" style="margin-top:.4rem" hidden>
     <div class="card" style="margin-top:1rem;justify-content:center;text-align:center" id="etikett-vorschau"></div>
-    <p class="muted" style="font-size:.8rem">Ein Bogen A4 mit 135 Etiketten (32 × 10 mm). Beim Drucken „Tatsächliche Größe“ oder 100 % wählen.</p>`,
+    <p class="muted" style="font-size:.8rem">Ein Bogen A4 mit 135 Etiketten (32 × 10 mm). ${iphone ? 'Im Teilen-Menü „Drucken“ antippen.' : 'Beim Drucken „Tatsächliche Größe“ oder 100 % wählen.'}</p>`,
     async (data, close) => {
       const ort = (data.ort === '*' ? data.ortNeu : data.ort).trim();
       if (!ort) return alert('Bitte den Ort angeben.');
-      /* Vor jedem await öffnen, sonst blockt das iPhone das neue Fenster */
-      const zeilen = etikettZeilen(los.honeyType, ort, data.mhd), iphone = istIPhone();
-      if (iphone) druckeSeite(etikettDruckHTML(zeilen, textBreite));
-      else if (!window.open('./api/etiketten.pdf?' + new URLSearchParams({z1: zeilen[0], z2: zeilen[1], z3: zeilen[2]}), '_blank')) return alert('Bitte Pop-ups erlauben, um zu drucken.');
+      const url = pdfAdresse(ort, data.mhd);
+      if (iphone) { if (!await etikettenTeilen(() => pdfLaden(url))) return; }
+      else if (!window.open(url, '_blank')) return alert('Bitte Pop-ups erlauben, um zu drucken.');
       close();
       if (ort === zuletzt) return;
       const frisch = await apiGet('./api/settings');
@@ -4305,6 +4310,7 @@ function etikettForm(los, settings) {
     const ort = (feld('ort').value === '*' ? feld('ortNeu').value : feld('ort').value).trim();
     back.querySelector('#etikett-vorschau').innerHTML =
       `<div>${esc(etikettSorte(los.honeyType))}<br>${esc(ort || '…')} / Deutschland<br>MHD ${fmtDate(feld('mhd').value)}</div>`;
+    if (iphone && navigator.canShare && ort && feld('ort').value !== '*') pdfLaden(pdfAdresse(ort, feld('mhd').value));
   };
   ['mhd', 'ort', 'ortNeu'].forEach(n => { feld(n).oninput = zeigen; });
   zeigen();
@@ -4329,13 +4335,17 @@ function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
       table{border-collapse:collapse;width:100%}
       th,td{border:1px solid #999;padding:3px 6px;text-align:left;vertical-align:top}
       th{background:#f0f0f0} .r{text-align:right}
-      table.kopf{width:auto;min-width:60%} table.kopf th{width:4.5cm}
+      .oben{display:flex;justify-content:space-between;gap:.4cm;page-break-inside:avoid} .oben>div:first-child{flex:1;min-width:0}
+      .kopf th{width:2.9cm} .kopf td{overflow-wrap:anywhere}
+      /* Platz für den Zettel vom Eimer (9 × 9 cm), ringsum gut 7 mm für den Tesafilm */
+      .zettel{flex:none;box-sizing:border-box;width:10.5cm;height:10.5cm;border:1px dashed #999;color:#999;display:flex;align-items:center;justify-content:center;text-align:center}
       tr{page-break-inside:avoid} thead{display:table-header-group}
       .m{text-align:center} table.rein{page-break-inside:avoid}
       .kasten{display:inline-block;width:12px;height:12px;border:1px solid #000;font-size:12px;line-height:12px;font-weight:700}
       .unterschrift{width:7cm;margin:2cm 0 0 auto;border-top:1px solid #000;padding-top:4px;text-align:center;page-break-inside:avoid}
       .ende{page-break-inside:avoid}
     </style></head><body>
+    <div class="oben"><div>
     <h1>Abfüllprotokoll</h1>
     <div class="sub">${betrieb?esc(betrieb)+' · ':''}gedruckt am ${heute}</div>
     <table class="kopf">
@@ -4349,7 +4359,8 @@ function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
       ${zeile('Abgefüllt', `${glaeserText(glaeser.length)}, ${kgText(gramm)}`)}
       ${zeile('Rest im Eimer', !nurTag && los.amountKg ? kgText(los.amountKg*1000-gramm) : '')}
       ${zeile('Notizen', esc(los.notes||'').replace(/\n/g,'<br>'))}
-    </table>
+    </table></div>
+    <div class="zettel">Zettel vom Eimer<br>hier aufkleben<br>(9 × 9 cm)</div></div>
     <h2>Zusammenfassung</h2>
     <table><thead><tr><th>Glasgröße</th><th class="r">Gläser</th><th class="r">Summe</th><th class="r">Durchschnitt</th><th class="r">Leichtestes</th><th class="r">Schwerstes</th><th class="r">Unter Soll</th><th class="r">Ø Füllzeit</th></tr></thead><tbody>
     ${abfuellSummen(glaeser).map(s => `<tr><td>${s.soll} g</td><td class="r">${s.anzahl}</td><td class="r">${kgText(s.summe)}</td><td class="r">${zahl(s.schnitt)} g</td><td class="r">${s.min} g</td><td class="r">${s.max} g</td><td class="r">${s.unter}</td><td class="r">${s.dauer?Math.round(s.dauer)+' s':'–'}</td></tr>`).join('')}

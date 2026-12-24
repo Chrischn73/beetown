@@ -1,5 +1,4 @@
 """Etiketten-PDF und Druckknopf (v2.9.69)."""
-import json
 import os
 import re
 import urllib.parse
@@ -46,15 +45,5 @@ def test_jede_druckseite_hat_den_knopf():
     with open(os.path.join(PROJEKT, "static", "app.js"), encoding="utf-8") as f:
         js = f.read()
     assert js.count("window.open('', '_blank')") == 1     # nur in druckeSeite()
-    assert len(re.findall(r"^ +(?:if \(iphone\) )?druckeSeite\(", js, re.M)) == 8
-    assert js.count("${DRUCK_FUSS}") == 8                 # dazu die Etiketten auf dem iPhone
-
-
-@braucht_node
-def test_iphone_bogen_steht_genau_wie_das_pdf(app):
-    html = _js(["etikettDruckHTML"], "globalThis.esc=s=>s;globalThis.DRUCK_FUSS='';return etikettDruckHTML(%s,()=>10)" % json.dumps(ZEILEN))
-    svg = [(float(x), float(y)) for x, y in re.findall(r'<text x="([\d.]+)" y="([\d.]+)"', html)]
-    pdf = _pdf(app, ZEILEN)[1]
-    y_pdf = sorted({round(297 - float(m) * 25.4 / 72, 1) for m in re.findall(rb"1 0 0 1 [\d.]+ ([\d.]+) Tm", pdf)})
-    y_svg = sorted({y for _, y in svg})
-    assert len(svg) == 405 and len(y_svg) == len(y_pdf) and all(abs(a - b) < 0.1 for a, b in zip(y_svg, y_pdf))
+    assert len(re.findall(r"^ +druckeSeite\(", js, re.M)) == 7
+    assert js.count("${DRUCK_FUSS}") == 7
