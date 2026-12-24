@@ -4351,7 +4351,7 @@ function etikettNachweisHTML(zeilen, kopf) {
       .k{font-size:12px;color:#444} .fazit{border:2px solid #000;padding:8px 12px;font-weight:700;page-break-inside:avoid}${IMKEREI_CSS}`;
   return `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Nachweis Schriftgröße Honigetikett</title>
     <style>
-      @page{margin:1.5cm}
+      @page{margin:1.5cm 1cm 1.5cm 2cm}   /* links Platz zum Lochen */
       ${regeln}
       @media screen{body{margin:1.5cm}}
       ${istIPhone() ? `@media print{${dreiViertel(regeln)}}` : ''}
@@ -4500,7 +4500,7 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
       .ende{page-break-inside:avoid}${IMKEREI_CSS}`;
   return `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Abfüllprotokoll ${esc(losName(los))}</title>
     <style>
-      @page{margin:1.5cm}
+      @page{margin:1.5cm 1cm 1.5cm 2cm}   /* links Platz zum Lochen */
       ${regeln}
       @media screen{body{margin:1.5cm}}
       ${istIPhone() ? `@media print{${dreiViertel(regeln)}}` : ''}

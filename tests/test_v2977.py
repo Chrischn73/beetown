@@ -74,3 +74,9 @@ def test_protokoll_melitherm_und_erwaermung():
         return [re.sub("<.*?>", "", re.search(f"<th>{t}</th><td>(.*?)</td>", html)[1]) for t in ("Melitherm", "Erwärmt")]
     assert zeilen("{lot:'ST 1',melitherm:1,warmed:1,warmTempC:38.5,warmMethod:'Wärmeschrank'}") == ["✓ eingesetzt", "✓ 38,5 °C, Wärmeschrank"]
     assert zeilen("{lot:'ST 1'}") == [" eingesetzt", " ja"]          # leeres Kaestchen, auf Papier ankreuzbar
+
+
+@braucht_node
+def test_links_bleibt_platz_zum_lochen():
+    html = _js(BAUSTEINE, HILFEN + "return abfuellDruckHTML({lot:'ST 1'},[],false,'')")
+    assert "@page{margin:1.5cm 1cm 1.5cm 2cm}" in html      # Lochung reicht bis 1,5 cm; Breite bleibt 18 cm
