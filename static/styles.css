@@ -206,6 +206,12 @@ body{
   border:1px solid var(--line); border-radius:10px; cursor:pointer; background:var(--surface)}
 .check-item input{width:22px; height:22px; accent-color:var(--honey)}
 
+/* ---------- Abfüllung: Reinigung je Abfülltag ---------- */
+.reinigung{width:100%; border-collapse:collapse; margin:0 0 .8rem; background:var(--surface); font-size:.9rem}
+.reinigung th,.reinigung td{border:1px solid var(--line); padding:.4rem .6rem; text-align:center}
+.reinigung th:first-child,.reinigung td:first-child{text-align:left}
+.reinigung input{width:24px; height:24px; accent-color:var(--honey); vertical-align:middle}
+
 /* ---------- Einstellungen: Startseite-Buttons einzeln (Groesse/Text je Zeile) ---------- */
 .home-btn-cfg-row{padding:.6rem 0; border-bottom:1px solid var(--line)}
 .home-btn-cfg-row:last-child{border-bottom:none}

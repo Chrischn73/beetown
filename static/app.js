@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.69';
+const APP_VERSION = 'v2.9.70';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -3897,6 +3897,31 @@ function abfuellTage(glaeser) {
   return Object.keys(je).sort((a, b) => !a ? -1 : !b ? 1 : b.localeCompare(a)).map(tag => ({tag, glaeser: je[tag]}));
 }
 
+/* Reinigung je Abfülltag (seit v2.9.70): honey_lots.cleaning = {"JJJJ-MM-TT": ["glaeserVor", …]} */
+const REINIGUNG = [['glaeser', 'Gläser'], ['abfueller', 'Abfüller'], ['eimer', 'Eimer']];
+function reinigungLesen(los) {
+  try { const o = JSON.parse(los.cleaning); if (o && typeof o === 'object' && !Array.isArray(o)) return o; } catch(_) {}
+  return {};
+}
+function reinigungHTML(los, tag) {
+  const an = reinigungLesen(los)[tag] || [];
+  const haken = (k, wann) => `<td><input type="checkbox" data-rein="${k}" data-tag="${esc(tag)}" aria-label="${wann}" ${an.includes(k)?'checked':''}></td>`;
+  return `<table class="reinigung"><thead><tr><th>Gereinigt</th><th>vorher</th><th>danach</th></tr></thead><tbody>
+    ${REINIGUNG.map(([k, name]) => `<tr><td>${name}</td>${haken(k+'Vor', name+' vorher gereinigt')}${haken(k+'Nach', name+' danach gereinigt')}</tr>`).join('')}
+  </tbody></table>`;
+}
+/* Frisch laden, damit Haken von einem zweiten Gerät erhalten bleiben */
+async function reinigungSpeichern(losId, tag, punkt, an) {
+  const los = (await apiGet('./api/honey_lots')).find(l => l.id === losId);
+  if (!los) throw new Error('Diesen Eimer gibt es nicht mehr.');
+  const alle = reinigungLesen(los), liste = (alle[tag] || []).filter(p => p !== punkt);
+  if (an) liste.push(punkt);
+  if (liste.length) alle[tag] = liste; else delete alle[tag];
+  const cleaning = JSON.stringify(alle);
+  await api('PUT', './api/honey_lots/' + losId, {cleaning});
+  return cleaning;
+}
+
 function sorteForm(existing, onSaved) {
   openModal(existing ? 'Honigsorte bearbeiten' : 'Neue Honigsorte', `
     <label class="lbl">Name</label>
@@ -4101,6 +4126,8 @@ async function renderAbfuellLos() {
   setHeader(losName(los), true);
   const neuZeichnen = () => { if (nav.view==='abfuelllos') renderAbfuellLos(); };
   const tage = abfuellTage(glaeser), summen = abfuellSummen(glaeser);
+  /* Schon vor dem ersten Glas abhaken können */
+  const vorab = los.fillDay === todayInput() && los.status !== 'done' && !tage.some(t => t.tag === los.fillDay);
   const andere = lose.filter(l => l.id !== losId);
   const losAuswahl = (mitLeer) => `<select class="inp" name="lotId">${mitLeer?`<option value="">${esc(losName(los))}</option>`:''}${andere.map(l =>
     `<option value="${esc(l.id)}">${esc(losName(l))}${l.honeyType?' · '+esc(l.honeyType):''}</option>`).join('')}</select>`;
@@ -4120,12 +4147,14 @@ async function renderAbfuellLos() {
     </div>
     <button class="btn btn-ghost" id="btn-etiketten" style="margin-bottom:.4rem">🏷 Etiketten drucken</button>
     ${glaeser.length ? '<button class="btn btn-primary" id="btn-print-los" style="margin-bottom:.4rem">🖨 Abfüllprotokoll drucken</button>' : ''}
+    ${vorab ? `<h2 class="section-h">${fmtDate(los.fillDay)} · noch keine Gläser</h2>${reinigungHTML(los, los.fillDay)}` : ''}
     ${tage.map((t, i) => `
       <h2 class="section-h">${t.tag ? fmtDate(t.tag) : 'Zeit unbekannt'} · ${glaeserText(t.glaeser.length)}</h2>
       <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.5rem">
         ${tage.length>1?`<button class="btn btn-ghost btn-sm" data-druck="${i}">🖨 Nur diesen Tag</button>`:''}
         ${andere.length?`<button class="btn btn-ghost btn-sm" data-umbuchen="${i}">Anderem Eimer zuordnen</button>`:''}
       </div>
+      ${reinigungHTML(los, t.tag)}
       <ul class="card-list">${t.glaeser.slice().reverse().map(g => `
         <li class="card" data-glas="${esc(g.id)}" style="padding:.5rem .8rem">
           <div class="card-main"><div class="card-sub">Nr. ${g.nr}${g.date?' · '+esc(g.date.slice(11,16)):''} · ${g.durationS} s${g.notes?' · '+esc(g.notes):''}</div></div>
@@ -4134,6 +4163,13 @@ async function renderAbfuellLos() {
 
   document.getElementById('btn-edit-los').onclick = () => losForm(los, settings, neuZeichnen, () => { if (nav.view==='abfuelllos') go('abfuellung'); });
   document.getElementById('btn-etiketten').onclick = () => etikettForm(los, settings);
+  const haken = [...app.querySelectorAll('[data-rein]')];
+  haken.forEach(el => { el.onchange = async () => {
+    haken.forEach(h => { h.disabled = true; });      /* nacheinander, sonst überholt ein Haken den anderen */
+    try { los.cleaning = await reinigungSpeichern(los.id, el.dataset.tag, el.dataset.rein, el.checked); }
+    catch(e) { el.checked = !el.checked; alert('Nicht gespeichert: ' + e.message); }
+    finally { haken.forEach(h => { h.disabled = false; }); }
+  }; });
   const druck = document.getElementById('btn-print-los');
   if (druck) druck.onclick = () => printAbfuellung(los, glaeser);
   app.querySelectorAll('[data-druck]').forEach(b => { b.onclick = () => printAbfuellung(los, tage[+b.dataset.druck].glaeser, true); });
@@ -4257,6 +4293,9 @@ function etikettForm(los, settings) {
 }
 
 function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
+  const rein = reinigungLesen(los);
+  /* Nicht abgehakt = leeres Kästchen, lässt sich auf dem Papier ankreuzen */
+  const kasten = (tag, k) => `<td class="m"><span class="kasten">${(rein[tag]||[]).includes(k)?'✓':''}</span></td>`;
   const heute = new Date().toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric'});
   const gramm = glaeser.reduce((a, g) => a + (g.weightG || 0), 0);
   const tage = [...new Set(glaeser.map(g => (g.date||'').slice(0,10)).filter(Boolean))].sort();
@@ -4274,6 +4313,10 @@ function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
       th{background:#f0f0f0} .r{text-align:right}
       table.kopf{width:auto;min-width:60%} table.kopf th{width:4.5cm}
       tr{page-break-inside:avoid} thead{display:table-header-group}
+      .m{text-align:center} table.rein{page-break-inside:avoid}
+      .kasten{display:inline-block;width:12px;height:12px;border:1px solid #000;font-size:12px;line-height:12px;font-weight:700}
+      .unterschrift{width:7cm;margin:2cm 0 0 auto;border-top:1px solid #000;padding-top:4px;text-align:center;page-break-inside:avoid}
+      .ende{page-break-inside:avoid}
     </style></head><body>
     <h1>Abfüllprotokoll</h1>
     <div class="sub">${betrieb?esc(betrieb)+' · ':''}gedruckt am ${heute}</div>
@@ -4293,11 +4336,17 @@ function abfuellDruckHTML(los, glaeser, nurTag, betrieb) {
     <table><thead><tr><th>Glasgröße</th><th class="r">Gläser</th><th class="r">Summe</th><th class="r">Durchschnitt</th><th class="r">Leichtestes</th><th class="r">Schwerstes</th><th class="r">Unter Soll</th><th class="r">Ø Füllzeit</th></tr></thead><tbody>
     ${abfuellSummen(glaeser).map(s => `<tr><td>${s.soll} g</td><td class="r">${s.anzahl}</td><td class="r">${kgText(s.summe)}</td><td class="r">${zahl(s.schnitt)} g</td><td class="r">${s.min} g</td><td class="r">${s.max} g</td><td class="r">${s.unter}</td><td class="r">${s.dauer?Math.round(s.dauer)+' s':'–'}</td></tr>`).join('')}
     </tbody></table>
+    <h2>Reinigung</h2>
+    <table class="rein"><thead><tr><th rowspan="2">Abfülltag</th>${REINIGUNG.map(([, name]) => `<th class="m" colspan="2">${name}</th>`).join('')}</tr>
+      <tr>${REINIGUNG.map(() => '<th class="m">vorher</th><th class="m">danach</th>').join('')}</tr></thead><tbody>
+    ${abfuellTage(glaeser).reverse().map(({tag}) => `<tr><td>${tag ? fmtDate(tag) : 'unbekannt'}</td>${REINIGUNG.map(([k]) => kasten(tag, k+'Vor') + kasten(tag, k+'Nach')).join('')}</tr>`).join('')}
+    </tbody></table>
     <h2>Alle Gläser</h2>
     <table><thead><tr><th class="r">Lfd.</th><th class="r">Glas-Nr.</th><th>Zeit</th><th class="r">Soll</th><th class="r">Ist</th><th class="r">Abweichung</th><th>Glas</th><th class="r">Füllzeit</th><th>Hinweis</th></tr></thead><tbody>
     ${glaeser.map((g, i) => { const ab = g.weightG - g.targetG; return `<tr><td class="r">${i+1}</td><td class="r">${g.nr}</td><td>${g.date?fmtDateTime(g.date):'unbekannt'}</td><td class="r">${g.targetG} g</td><td class="r">${g.weightG} g</td><td class="r">${ab>0?'+':ab<0?'−':''}${Math.abs(ab)} g</td><td>${esc(g.glass||'')}</td><td class="r">${g.durationS} s</td><td>${esc(g.notes||'')}</td></tr>`; }).join('')}
     </tbody></table>
-    <p style="color:#555">Gewichte laut Waage des Abfüllers.</p>
+    <div class="ende"><p style="color:#555">Gewichte laut Waage des Abfüllers.</p>
+      <div class="unterschrift">Datum, Unterschrift</div></div>
     ${DRUCK_FUSS}
     </body></html>`;
 }
