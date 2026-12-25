@@ -10,7 +10,8 @@ from test_v2965 import _js, braucht_node
 from test_v2967 import _los
 
 ALLE = ["glaeserVor", "glaeserNach", "abfuellerVor", "abfuellerNach", "eimerVor", "eimerNach"]
-BAUSTEINE = ["reinigungLesen", "abfuellSummen", "abfuellTage", "abfuellDruckHTML", "REINIGUNG", "IMKEREI_CSS"]
+BAUSTEINE = ["reinigungLesen", "abfuellSummen", "abfuellTage", "abfuellDruckHTML", "REINIGUNG", "REINIGUNG_IMMER", "reinigungAn", "IMKEREI_CSS"]
+LEER = ["", "✓", "✓"] + [""] * 5      # Glaeser und Abfueller vorher sind immer abgehakt
 HILFEN = """for (const n of ['esc','losName','fmtNum','fmtDate','fmtDateTime','kgText','glaeserText','kgZahl']) globalThis[n]=x=>String(x&&x.lot||x);
 globalThis.DRUCK_FUSS=''; globalThis.istIPhone=()=>false;"""
 
@@ -46,7 +47,7 @@ def test_migration_alter_bestand(app):
 @braucht_node
 def test_protokoll_zeigt_haken_je_tag_und_leere_kaesten():
     html = _druck(json.dumps({"2026-12-23": ALLE, "2026-12-24": ["abfuellerVor"]}), ["2026-12-23", "2026-12-24", "2026-12-24"])
-    assert _kaesten(html) == {"2026-12-23": [""] + ["✓"] * 5 + [""] * 2, "2026-12-24": ["", "", "", "✓"] + [""] * 4}
+    assert _kaesten(html) == {"2026-12-23": [""] + ["✓"] * 5 + [""] * 2, "2026-12-24": ["", "✓", "✓"] + [""] * 5}
     assert html.count('<div class="zettel">') == 1
     assert html.count("Datum, Unterschrift") == 1 and html.index("Alle Gläser") < html.index("Datum, Unterschrift")
 
@@ -54,16 +55,16 @@ def test_protokoll_zeigt_haken_je_tag_und_leere_kaesten():
 @braucht_node
 def test_ohne_oder_mit_kaputten_angaben_nur_leere_kaesten():
     for c in (None, "", "kaputt", "[]", "null"):
-        assert _kaesten(_druck(c, ["2026-12-24", ""])) == {"2026-12-24": [""] * 8, "unbekannt": [""] * 8}, c
+        assert _kaesten(_druck(c, ["2026-12-24", ""])) == {"2026-12-24": LEER, "unbekannt": LEER}, c
 
 
 @braucht_node
 def test_speichern_erhaelt_haken_vom_zweiten_geraet():
-    r = _js(["reinigungLesen", "reinigungSpeichern"], """const db={id:'a',cleaning:'{"T1":["eimerVor"],"T2":["glaeserVor"]}'};
+    r = _js(["REINIGUNG_IMMER", "reinigungLesen", "reinigungSpeichern"], """const db={id:'a',cleaning:'{"T1":["eimerNach"],"T2":["glaeserNach"]}'};
       globalThis.apiGet=async()=>[db]; globalThis.api=async(m,p,b)=>Object.assign(db,b);
-      await reinigungSpeichern('a','T1','glaeserVor',true); await reinigungSpeichern('a','T2','glaeserVor',false);
+      await reinigungSpeichern('a','T1','glaeserNach',true); await reinigungSpeichern('a','T2','glaeserNach',false);
       return JSON.parse(db.cleaning)""")
-    assert r == {"T1": ["eimerVor", "glaeserVor"]}
+    assert r == {"T1": ["eimerNach", "glaeserNach"]}
 
 
 # ---------- Drucken aus der iPhone-App ----------

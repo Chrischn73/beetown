@@ -3935,13 +3935,16 @@ function abfuellTage(glaeser) {
    Mit false gibt es nur ein Danach: Im Eimer ist vorher schon Honig drin. */
 const REINIGUNG = [['glaeser', 'Gläser', true], ['abfueller', 'Abfüller', true], ['eimer', 'Eimer', false],
   ['melitherm', 'Melitherm', false], ['spuele', 'Spüle', false]];
+/* Vorher immer gereinigt: Haken sitzt von selbst, gespeichert wird nur das Abwählen als "…Nein" (seit v2.9.80) */
+const REINIGUNG_IMMER = ['glaeserVor', 'abfuellerVor'];
+const reinigungAn = (liste, k) => REINIGUNG_IMMER.includes(k) ? !liste.includes(k + 'Nein') : liste.includes(k);
 function reinigungLesen(los) {
   try { const o = JSON.parse(los.cleaning); if (o && typeof o === 'object' && !Array.isArray(o)) return o; } catch(_) {}
   return {};
 }
 function reinigungHTML(los, tag) {
   const an = reinigungLesen(los)[tag] || [];
-  const haken = (k, wann) => `<td><input type="checkbox" data-rein="${k}" data-tag="${esc(tag)}" aria-label="${wann}" ${an.includes(k)?'checked':''}></td>`;
+  const haken = (k, wann) => `<td><input type="checkbox" data-rein="${k}" data-tag="${esc(tag)}" aria-label="${wann}" ${reinigungAn(an, k)?'checked':''}></td>`;
   return `<label class="check-item" style="margin-bottom:.5rem"><input type="checkbox" data-rein="letzte" data-tag="${esc(tag)}" ${an.includes('letzte')?'checked':''}><span>Letzte Abfüllung</span></label>
     <table class="reinigung"><thead><tr><th>Gereinigt</th><th>vorher</th><th>danach</th></tr></thead><tbody>
     ${REINIGUNG.map(([k, name, vorher]) => `<tr><td>${name}</td>${vorher ? haken(k+'Vor', name+' vorher gereinigt') : '<td></td>'}${haken(k+'Nach', name+' danach gereinigt')}</tr>`).join('')}
@@ -3949,6 +3952,7 @@ function reinigungHTML(los, tag) {
 }
 /* Frisch laden, damit Haken von einem zweiten Gerät erhalten bleiben */
 async function reinigungSpeichern(losId, tag, punkt, an) {
+  if (REINIGUNG_IMMER.includes(punkt)) { punkt += 'Nein'; an = !an; }
   const los = (await apiGet('./api/honey_lots')).find(l => l.id === losId);
   if (!los) throw new Error('Diesen Eimer gibt es nicht mehr.');
   const alle = reinigungLesen(los), liste = (alle[tag] || []).filter(p => p !== punkt);
@@ -4516,10 +4520,10 @@ function etikettForm(los, settings) {
    Mit drei Vierteln aller Maße kommt dieselbe Größe heraus wie am PC. */
 const dreiViertel = (css) => css.replace(/(\d+(?:\.\d+)?)(px|cm)\b/g, (_, n, einheit) => +(n * .75).toFixed(3) + einheit);
 function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
-  const rein = reinigungLesen(los);
+  const rein = reinigungLesen(los), vorherListe = REINIGUNG.filter(([, , vorher]) => vorher);
   /* Nicht abgehakt = leeres Kästchen, lässt sich auf dem Papier ankreuzen */
   const haken = (an) => `<span class="kasten m">${an?'✓':''}</span>`;
-  const kasten = (tag, k) => `<td class="m">${haken((rein[tag]||[]).includes(k))}</td>`;
+  const kasten = (tag, k) => `<td class="m">${haken(reinigungAn(rein[tag]||[], k))}</td>`;
   const heute = new Date().toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric'});
   const gramm = glaeser.reduce((a, g) => a + (g.weightG || 0), 0);
   const tage = [...new Set(glaeser.map(g => (g.date||'').slice(0,10)).filter(Boolean))].sort();
@@ -4576,9 +4580,9 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
     ${abfuellSummen(glaeser).map(s => `<tr><td>${s.soll} g</td><td class="r">${s.anzahl}</td><td class="r">${kgText(s.summe)}</td><td class="r">${zahl(s.schnitt)} g</td><td class="r">${s.min} g</td><td class="r">${s.max} g</td><td class="r">${s.unter}</td><td class="r">${s.dauer?Math.round(s.dauer)+' s':'–'}</td></tr>`).join('')}
     </tbody></table>
     <h2>Reinigung</h2>
-    <table class="rein"><thead><tr><th rowspan="2">Abfülltag</th><th class="m" rowspan="2">Letzte<br>Abfüllung</th>${REINIGUNG.map(([, name, vorher]) => `<th class="m" colspan="${vorher ? 2 : 1}">${name}</th>`).join('')}</tr>
-      <tr>${REINIGUNG.map(([, , vorher]) => (vorher ? '<th class="m">vorher</th>' : '') + '<th class="m">danach</th>').join('')}</tr></thead><tbody>
-    ${abfuellTage(glaeser).reverse().map(({tag}) => `<tr><td>${tag ? fmtDate(tag) : 'unbekannt'}</td>${kasten(tag, 'letzte')}${REINIGUNG.map(([k, , vorher]) => (vorher ? kasten(tag, k+'Vor') : '') + kasten(tag, k+'Nach')).join('')}</tr>`).join('')}
+    <table class="rein"><thead><tr><th rowspan="2">Abfülltag</th><th class="m" rowspan="2">Letzte<br>Abfüllung</th><th class="m" colspan="${vorherListe.length}">Vorher gereinigt</th><th class="m" colspan="${REINIGUNG.length}">Danach gereinigt</th></tr>
+      <tr>${[...vorherListe, ...REINIGUNG].map(([, name]) => `<th class="m">${name}</th>`).join('')}</tr></thead><tbody>
+    ${abfuellTage(glaeser).reverse().map(({tag}) => `<tr><td>${tag ? fmtDate(tag) : 'unbekannt'}</td>${kasten(tag, 'letzte')}${vorherListe.map(([k]) => kasten(tag, k+'Vor')).join('')}${REINIGUNG.map(([k]) => kasten(tag, k+'Nach')).join('')}</tr>`).join('')}
     </tbody></table>
     <h2>Alle Gläser</h2>
     <table><thead><tr><th class="r">Lfd.</th><th class="r">Glas-Nr.</th><th>Zeit</th><th class="r">Soll</th><th class="r">Ist</th><th class="r">Abweichung</th><th>Glas</th><th class="r">Füllzeit</th><th>Hinweis</th></tr></thead><tbody>
