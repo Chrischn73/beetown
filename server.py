@@ -560,6 +560,7 @@ SCHEMA = {
         Sp("melitherm", "INTEGER", "0", "bool", False), Sp("warmed", "INTEGER", "0", "bool", False),
         Sp("warmTempC", "REAL", "0", "float", 0), Sp("warmMethod"),  # beide nur v2.9.77, seitdem warming
         Sp("warming"),  # Erwaermung je Methode als JSON-Text, baut und liest nur app.js (seit v2.9.78)
+        Sp("place"),  # Ort wie auf dem Etikett, setzt auch der Etikettendruck (seit v2.9.79)
         Sp("cleaning"),  # Reinigung je Abfuelltag als JSON-Text, baut und liest nur app.js (seit v2.9.70)
     ],
     "honey_fillings": [

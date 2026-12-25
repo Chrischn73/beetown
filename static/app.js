@@ -4046,6 +4046,9 @@ function losForm(existing, settings, onSaved, onDeleted) {
     <label class="lbl">Honigsorte</label>
     <select class="inp" name="honeyType">${optionen(existing ? existing.honeyType : sorten[0]?.name)}</select>
     <button type="button" class="btn btn-ghost btn-sm" id="los-neue-sorte" style="margin-top:.4rem">+ Neue Sorte</button>
+    <label class="lbl">Ort (wie auf dem Etikett, optional)</label>
+    <input class="inp" name="place" type="text" maxlength="40" list="los-orte" autocomplete="off" value="${esc(existing?.place||'')}">
+    <datalist id="los-orte">${ortsListe(settings).map(o => `<option value="${esc(o)}">`).join('')}</datalist>
     <label class="lbl">Datum auf dem Eimer</label>
     <input class="inp" name="date" type="date" value="${esc(existing ? existing.date : todayInput())}">
     <label class="lbl">Losnummer (Aufkleber)</label>
@@ -4071,7 +4074,7 @@ function losForm(existing, settings, onSaved, onDeleted) {
       const waerme = waermeLesen(erwaermt.checked, methoden.filter(m => m.querySelector('input').checked).map(m => ({
         womit: m.dataset.womit, grad: m.querySelector('.los-grad').value, std: m.querySelector('.los-std').value, min: m.querySelector('.los-min').value})));
       if (typeof waerme === 'string') return alert(waerme);
-      const werte = {...data, ...waerme, melitherm: document.getElementById('los-melitherm').checked, amountKg: menge, waterPct: wasser, buckets: Math.max(1, parseInt(data.buckets) || 1)};
+      const werte = {...data, ...waerme, place: data.place.trim(), melitherm: document.getElementById('los-melitherm').checked, amountKg: menge, waterPct: wasser, buckets: Math.max(1, parseInt(data.buckets) || 1)};
       if (existing) await api('PUT', './api/honey_lots/' + existing.id, {...werte, status: document.getElementById('los-fertig').checked ? 'done' : 'active'});
       else await api('POST', './api/honey_lots', {...werte, neueId: neu});
       close();
@@ -4417,10 +4420,11 @@ function versatzOptionen(wert, minus, plus) {
   return Array.from({length: 51}, (_, i) => (i - 25) / 5).map(mm =>
     `<option value="${mm}" ${mm===wert?'selected':''}>${mm ? Math.abs(mm).toFixed(1).replace('.', ',') + ' mm ' + (mm < 0 ? minus : plus) : 'nicht verschieben'}</option>`).join('');
 }
+const ortsListe = (settings, ...weitere) => [...new Set([...ETIKETT_ORTE, ...Object.values(etikettOrte(settings)), ...weitere])];
 function etikettForm(los, settings) {
   if (!los.honeyType) return alert('Bitte beim Eimer zuerst die Honigsorte eintragen.');
-  const gemerkt = etikettOrte(settings), zuletzt = gemerkt[los.honeyType];
-  const orte = [...new Set([...ETIKETT_ORTE, ...Object.values(gemerkt)])];
+  const zuletzt = etikettOrte(settings)[los.honeyType], vorwahl = los.place || zuletzt;
+  const orte = ortsListe(settings, ...(los.place ? [los.place] : []));
   const mhd = [[12, '+ 1 Jahr'], [18, '+ 1,5 Jahre'], [24, '+ 2 Jahre']].map(([m, text]) => ({text, tag: plusMonate(todayInput(), m)}));
   const iphone = istIPhone(), versatz = etikettVersatz(settings), schrift = etikettPt(settings);
   const pdfAdresse = (ort, tag, rechts, runter, pt, was = 'etiketten.pdf') => {
@@ -4441,7 +4445,7 @@ function etikettForm(los, settings) {
     <label class="lbl">Mindestens haltbar bis</label>
     <select class="inp" name="mhd">${mhd.map((o, i) => `<option value="${o.tag}" ${i===2?'selected':''}>${fmtDate(o.tag)} (heute ${o.text})</option>`).join('')}</select>
     <label class="lbl">Ort</label>
-    <select class="inp" name="ort">${zuletzt?'':'<option value="">– bitte wählen –</option>'}${orte.map(o => `<option value="${esc(o)}" ${o===zuletzt?'selected':''}>${esc(o)}</option>`).join('')}<option value="*">Anderer Ort …</option></select>
+    <select class="inp" name="ort">${vorwahl?'':'<option value="">– bitte wählen –</option>'}${orte.map(o => `<option value="${esc(o)}" ${o===vorwahl?'selected':''}>${esc(o)}</option>`).join('')}<option value="*">Anderer Ort …</option></select>
     <input class="inp" name="ortNeu" type="text" maxlength="40" placeholder="Ort eingeben" style="margin-top:.4rem" hidden>
     <div class="card" style="margin-top:1rem;justify-content:center;text-align:center" id="etikett-vorschau"></div>
     <label class="lbl">Schriftgröße</label>
@@ -4459,6 +4463,11 @@ function etikettForm(los, settings) {
       if (iphone) { if (!await etikettenTeilen(() => pdfLaden(url))) return; }
       else if (!window.open(url, '_blank')) return alert('Bitte Pop-ups erlauben, um zu drucken.');
       close();
+      /* Der Ort gehört zum Eimer, damit er auch später noch richtig im Protokoll steht */
+      if (ort !== los.place) {
+        await api('PUT', './api/honey_lots/' + los.id, {place: ort});
+        los.place = ort;
+      }
       const neu = {};
       if (+data.rechts !== versatz.rechts || +data.runter !== versatz.runter)
         neu.etikettVersatz = JSON.stringify({rechts: +data.rechts, runter: +data.runter});
@@ -4546,6 +4555,7 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
     <table class="kopf">
       ${zeile('Losnummer', `<strong>${esc(losName(los))}</strong>`)}
       ${zeile('Honigsorte', esc(los.honeyType||'–'))}
+      ${zeile('Ort', esc(los.place||'') || '&nbsp;')}
       ${zeile('MHD', '<div class="etikett">Etikett aufkleben</div>')}
       ${zeile('Eimer', los.buckets > 1 ? los.buckets : '')}
       ${zeile('Honig insgesamt', los.amountKg ? esc(kgZahl(los.amountKg)) + ' kg' : '')}
