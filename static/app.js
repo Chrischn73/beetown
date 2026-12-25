@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.81';
+const APP_VERSION = 'v2.9.82';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -3902,12 +3902,49 @@ async function honigSortenAendern(fn) {
   await api('POST', './api/settings', {honigSorten: JSON.stringify(liste)});
   return liste;
 }
-/* Losnummer wie auf dem Eimer-Aufkleber: "ST 12.06.2025" */
+/* Eimer-Kennung wie auf dem Aufkleber: "ST 12.06.2025" */
 function losVorschlag(kuerzel, datum) {
   const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(datum || '');
   return [kuerzel, m ? `${m[3]}.${m[2]}.${m[1]}` : ''].filter(Boolean).join(' ');
 }
-const losName = (l) => l.lot || '(ohne Losnummer)';
+/* Gibt es die Kennung schon, kommt " / 2", " / 3" … dahinter */
+function losFrei(basis, lose, eigeneId) {
+  const belegt = new Set(lose.filter(l => l.id !== eigeneId).map(l => l.lot));
+  let lot = basis;
+  for (let n = 2; belegt.has(lot); n++) lot = `${basis} / ${n}`;
+  return lot;
+}
+/* Von selbst gebildet, auch mit " / 2"? Dann geht die Kennung bei Sorte und Datum mit */
+const losAutomatisch = (lot, basis) => lot.startsWith(basis) && /^( \/ \d+)?$/.test(lot.slice(basis.length));
+const losName = (l) => l.lot || '(ohne Kennung)';
+/* MHD auf den Gläsern, zugleich deren Los (seit v2.9.82): honey_lots.mhd =
+   [{"mhd":"JJJJ-MM-TT","druck":"JJJJ-MM-TT"}, …]. druck leer = von Hand eingetragen */
+function mhdListe(los) {
+  try { const l = JSON.parse(los.mhd); if (Array.isArray(l)) return l.filter(e => e && e.mhd); } catch(_) {}
+  return [];
+}
+const mhdText = (e) => fmtDate(e.mhd) + (e.druck ? ` (gedruckt ${fmtDate(e.druck)})` : '');
+/* Frisch laden, damit ein MHD von einem zweiten Gerät erhalten bleibt */
+async function etikettMerken(losId, place, mhd) {
+  const los = (await apiGet('./api/honey_lots')).find(l => l.id === losId);
+  if (!los) throw new Error('Diesen Eimer gibt es nicht mehr.');
+  const liste = mhdListe(los), neu = {};
+  if (place !== los.place) neu.place = place;
+  if (!liste.some(e => e.mhd === mhd)) neu.mhd = JSON.stringify([...liste, {mhd, druck: todayInput()}]);
+  if (Object.keys(neu).length) await api('PUT', './api/honey_lots/' + losId, neu);
+  return neu;
+}
+/* Alle Wörter müssen vorkommen. MHD auch als 25.12.28 oder 5.1.2028 */
+function abfuellSuche(lose, text) {
+  const worte = text.toLowerCase().replace(/(^|\D)(\d)(?=\.)/g, (_, davor, z) => davor + '0' + z).split(/\s+/).filter(Boolean);
+  return lose.filter(l => {
+    const heu = [l.lot, l.honeyType, l.place, ...mhdListe(l).flatMap(({mhd}) => {
+      const [j, m, t] = mhd.split('-');
+      return [`${t}.${m}.${j}`, `${t}.${m}.${j.slice(2)}`];
+    })].join(' ').toLowerCase();
+    return worte.every(w => heu.includes(w));
+  });
+}
 const kgText = (gramm) => fmtKg((gramm || 0) / 1000) + ' kg';
 /* fmtNum rundet auf eine Stelle, aus 12,55 kg würde beim Bearbeiten 12,6 */
 const kgZahl = (n) => String(Math.round(n * 1000) / 1000).replace('.', ',');
@@ -3967,7 +4004,7 @@ function sorteForm(existing, onSaved) {
   openModal(existing ? 'Honigsorte bearbeiten' : 'Neue Honigsorte', `
     <label class="lbl">Name</label>
     <input class="inp" name="name" type="text" maxlength="31" value="${esc(existing?.name||'')}" placeholder="z. B. Waldhonig">
-    <label class="lbl">Kürzel für die Losnummer</label>
+    <label class="lbl">Kürzel für die Eimer-Kennung</label>
     <input class="inp" name="kuerzel" type="text" maxlength="8" value="${esc(existing?.kuerzel||'')}" placeholder="z. B. WH">`,
     async (data, close) => {
       const neu = {name: data.name.trim(), kuerzel: data.kuerzel.trim()};
@@ -4041,8 +4078,9 @@ function waermeFelder(liste) {
 }
 /* Honigverordnung, Anlage 2 */
 const wasserHinweis = (n) => n > 20 ? 'Über 20 %: laut Honigverordnung zu viel für Honig (Heidehonig bis 23 %).' : '';
-function losForm(existing, settings, onSaved, onDeleted) {
-  let sorten = honigSorten(settings);
+function losForm(existing, settings, lose, onSaved, onDeleted) {
+  let sorten = honigSorten(settings), automatisch = false;
+  const mhdAlt = existing ? mhdListe(existing) : [];
   const optionen = (gewaehlt) => {
     const namen = sorten.map(s => s.name);
     if (gewaehlt && !namen.includes(gewaehlt)) namen.push(gewaehlt);
@@ -4058,8 +4096,12 @@ function losForm(existing, settings, onSaved, onDeleted) {
     <datalist id="los-orte">${ortsListe(settings).map(o => `<option value="${esc(o)}">`).join('')}</datalist>
     <label class="lbl">Datum auf dem Eimer</label>
     <input class="inp" name="date" type="date" value="${esc(existing ? existing.date : todayInput())}">
-    <label class="lbl">Losnummer (Aufkleber)</label>
-    <input class="inp" name="lot" type="text" maxlength="23" autocomplete="off" value="${esc(existing?.lot||'')}">
+    <div style="display:flex;align-items:center;flex-wrap:wrap;gap:.6rem;margin-top:.5rem">
+      <span>Aufkleber: <strong id="los-kennung"></strong></span>
+      <button type="button" class="btn btn-ghost btn-sm" id="los-aendern" style="margin:0;width:auto">ändern</button>
+    </div>
+    <input class="inp" name="lot" type="text" maxlength="23" autocomplete="off" aria-label="Eimer-Kennung (Aufkleber)" value="${esc(existing?.lot||'')}" style="margin-top:.4rem" hidden>
+    <p class="muted" id="los-doppelt" style="font-size:.8rem;margin:.4rem 0 0" hidden></p>
     <label class="lbl">Honig insgesamt (kg)</label>
     <input class="inp" name="amountKg" type="text" inputmode="decimal" placeholder="z. B. 25" value="${existing?.amountKg ? esc(kgZahl(existing.amountKg)) : ''}">
     <label class="lbl">Wassergehalt (%, optional)</label>
@@ -4070,10 +4112,16 @@ function losForm(existing, settings, onSaved, onDeleted) {
     <div id="los-waerme" hidden>${waermeFelder(waermeListe(existing))}</div>
     <label class="lbl">Anzahl Eimer mit diesem Aufkleber</label>
     <input class="inp" name="buckets" type="number" min="1" step="1" value="${existing?.buckets||1}">
+    ${existing ? `<label class="lbl">MHD auf den Gläsern</label>
+    <p class="muted" style="font-size:.8rem;margin:0 0 .4rem">Trägt der Etikettendruck ein. Zum Löschen das Datum leeren.</p>
+    ${[...mhdAlt, {mhd: '', druck: ''}].map((e, i) => `<div style="margin-bottom:.4rem">
+      <input class="inp" name="mhd${i}" type="date" value="${esc(e.mhd)}" aria-label="${e.mhd ? 'MHD' : 'Weiteres MHD'}">
+      <div class="muted" style="font-size:.8rem">${e.druck ? 'gedruckt ' + fmtDate(e.druck) : e.mhd ? 'von Hand eingetragen' : 'weiteres MHD'}</div></div>`).join('')}` : ''}
     <label class="lbl">Notizen (optional)</label>
     <textarea class="inp" name="notes" rows="2">${esc(existing?.notes||'')}</textarea>
     ${existing ? `<label class="check-item" style="margin-top:.8rem"><input type="checkbox" id="los-fertig" ${existing.status==='done'?'checked':''}><span>Leer / abgeschlossen (nicht mehr am Abfüller anzeigen)</span></label>` : ''}`,
     async (data, close, neu) => {
+      if (automatisch && !data.date) return alert('Bitte das Datum auf dem Eimer eingeben.');
       const menge = data.amountKg.trim() ? parseDecimal(data.amountKg) : 0;
       if (!(menge >= 0)) return alert('Bitte die Menge als Zahl eingeben.');
       const wasser = wasserLesen(data.waterPct);
@@ -4082,6 +4130,10 @@ function losForm(existing, settings, onSaved, onDeleted) {
         womit: m.dataset.womit, grad: m.querySelector('.los-grad').value, std: m.querySelector('.los-std').value, min: m.querySelector('.los-min').value})));
       if (typeof waerme === 'string') return alert(waerme);
       const werte = {...data, ...waerme, place: data.place.trim(), melitherm: document.getElementById('los-melitherm').checked, amountKg: menge, waterPct: wasser, buckets: Math.max(1, parseInt(data.buckets) || 1)};
+      /* Nur mitschicken, wenn hier geändert: Sonst ginge ein gerade gedrucktes MHD verloren */
+      const mhd = [...mhdAlt, {druck: ''}].map((e, i) => ({mhd: data['mhd' + i], druck: e.druck}))
+        .filter((e, i, l) => e.mhd && l.findIndex(x => x.mhd === e.mhd) === i);
+      if (existing && JSON.stringify(mhd) !== JSON.stringify(mhdAlt)) werte.mhd = JSON.stringify(mhd);
       if (existing) await api('PUT', './api/honey_lots/' + existing.id, {...werte, status: document.getElementById('los-fertig').checked ? 'done' : 'active'});
       else await api('POST', './api/honey_lots', {...werte, neueId: neu});
       close();
@@ -4108,14 +4160,27 @@ function losForm(existing, settings, onSaved, onDeleted) {
   [erwaermt, ...methoden.map(m => m.querySelector('input'))].forEach(el => { el.onchange = waermeZeigen; });
   waermeZeigen();
   wasserZeigen();
-  /* Vorschlag nachführen, solange die Losnummer nicht von Hand geändert wurde */
-  let vorschlag = existing ? null : '';
+  /* Die Kennung folgt Sorte und Datum, bis „ändern“ angetippt wird. Frei benannte Eimer behalten ihre. */
+  const basis = () => losVorschlag(sorten.find(s => s.name === feld('honeyType').value)?.kuerzel, feld('date').value);
+  const basisAlt = existing?.date ? basis() : '';
+  automatisch = !existing?.lot || (!!basisAlt && losAutomatisch(existing.lot, basisAlt));
   const nachfuehren = () => {
-    if (vorschlag === null || feld('lot').value !== vorschlag) return;
-    vorschlag = losVorschlag(sorten.find(s => s.name === feld('honeyType').value)?.kuerzel, feld('date').value);
-    feld('lot').value = vorschlag;
+    const b = basis();
+    if (automatisch) feld('lot').value = existing?.lot && b === basisAlt ? existing.lot : feld('date').value ? losFrei(b, lose, existing?.id) : '';
+    const lot = feld('lot').value, hinweis = back.querySelector('#los-doppelt');
+    back.querySelector('#los-kennung').textContent = lot || '–';
+    hinweis.hidden = !automatisch || !lot || lot === b || lot === existing?.lot;
+    hinweis.textContent = hinweis.hidden ? '' : `„${b}“ gibt es schon, deshalb „${lot.slice(b.length + 1)}“.${existing ? '' : ' Ist es derselbe Eimer? Dann nicht neu anlegen, sondern dort „Heute abfüllen“ antippen.'}`;
   };
   nachfuehren();
+  back.querySelector('#los-aendern').onclick = (ev) => {
+    automatisch = false;
+    ev.target.remove();
+    back.querySelector('#los-kennung').hidden = true;
+    back.querySelector('#los-doppelt').hidden = true;
+    feld('lot').hidden = false;
+    feld('lot').focus();
+  };
   feld('honeyType').onchange = nachfuehren;
   feld('date').onchange = nachfuehren;
   back.querySelector('#los-neue-sorte').onclick = () => sorteForm(null, (s) => {
@@ -4127,7 +4192,7 @@ function losForm(existing, settings, onSaved, onDeleted) {
 
 /* Aufgeklappte Jahre merken, damit sie nach dem Öffnen eines Eimers offen bleiben */
 const abfuellJahreOffen = new Set();
-/* Oben: was der Abfüller heute anbietet, dazu Gläser ohne Losnummer. Rest nach Jahr des Aufklebers, neuestes zuerst */
+/* Oben: was der Abfüller heute anbietet, dazu Gläser ohne Kennung. Rest nach Jahr des Aufklebers, neuestes zuerst */
 function abfuellGruppen(lose, heute) {
   const oben = [], je = {};
   lose.forEach(l => {
@@ -4153,6 +4218,7 @@ async function renderAbfuellung() {
           <div class="card-title">${esc(losName(l))}</div>
           <div class="card-sub">${esc(l.honeyType||'ohne Sorte')}${l.buckets>1?` · ${l.buckets} Eimer`:''}${l.amountKg?` · ${esc(kgZahl(l.amountKg))} kg`:''}</div>
           <div class="card-sub">${l.glasses ? `${glaeserText(l.glasses)} · ${kgText(l.filledG)} abgefüllt${rest!==null?` · Rest ${kgText(rest)}`:''}` : 'noch nicht abgefüllt'}${l.status==='done'?' · leer':''}</div>
+          ${mhdListe(l).length ? `<div class="card-sub">MHD ${mhdListe(l).map(e => fmtDate(e.mhd)).join(', ')}</div>` : ''}
         </div>
         ${frueher && l.lot ? `<button type="button" class="btn btn-ghost btn-sm" data-heute="${esc(l.id)}">Heute abfüllen</button>` : ''}
       </li>`;
@@ -4160,11 +4226,13 @@ async function renderAbfuellung() {
   const {oben, jahre} = abfuellGruppen(lose, todayInput());
   app.innerHTML = `
     <p class="muted" style="font-size:.8rem; margin:0 0 .8rem">Eimer anlegen, am Abfüller auswählen, abfüllen.
-    Der Abfüller zeigt nur die Eimer von heute. Der Abfüller meldet jedes Glas mit Gewicht und Losnummer hierher.</p>
+    Der Abfüller zeigt nur die Eimer von heute. Der Abfüller meldet jedes Glas mit Gewicht und Eimer hierher.</p>
     <div style="padding:.2rem 0 1rem">
       <button class="btn btn-primary" id="btn-add-los">+ Eimer anlegen</button>
     </div>
     ${lose.length === 0 ? emptyState('Noch keine Eimer', 'Lege den ersten Eimer mit Sorte und Datum an.') : ''}
+    ${lose.length ? '<input type="search" class="inp" id="abf-suche" placeholder="🔍 MHD, Eimer oder Sorte" aria-label="Eimer suchen" autocomplete="off" style="margin-bottom:.8rem"><div id="abf-treffer" hidden></div>' : ''}
+    <div id="abf-liste">
     ${lose.length ? `<h2 class="section-h">Heute am Abfüller</h2>` : ''}
     ${oben.length ? `<ul class="card-list">${oben.map(l => karte(l)).join('')}</ul>` : ''}
     ${lose.length && !oben.length ? '<p class="muted">Heute noch kein Eimer. Neu anlegen oder unten bei einem früheren „Heute abfüllen“ antippen.</p>' : ''}
@@ -4172,10 +4240,11 @@ async function renderAbfuellung() {
       <summary class="section-h rq-year-h">${esc(j.jahr)} <span class="muted">(${j.lose.length} Eimer)</span></summary>
       <ul class="card-list">${j.lose.map(l => karte(l, true)).join('')}</ul>
     </details>`).join('')}
+    </div>
     <details class="settings-section" style="margin-top:1.4rem">
       <summary class="section-h">Sorten und Kürzel</summary>
       <div class="settings-section-body">
-        <p class="muted">Das Kürzel steht vorn in der Losnummer. Zum Ändern antippen.</p>
+        <p class="muted">Das Kürzel steht vorn in der Eimer-Kennung. Zum Ändern antippen.</p>
         <ul class="card-list">${honigSorten(settings).map((s, i) => `
           <li class="card" data-sorte="${i}"><div class="card-main"><div class="card-title">${esc(s.name)}</div></div><div class="badge">${esc(s.kuerzel||'–')}</div></li>`).join('')}</ul>
         <button class="btn btn-ghost btn-sm" id="btn-add-sorte" style="margin-top:.6rem">+ Neue Sorte</button>
@@ -4192,18 +4261,31 @@ async function renderAbfuellung() {
       </div>
     </details>`;
 
-  document.getElementById('btn-add-los').onclick = () => losForm(null, settings, neuZeichnen);
-  app.querySelectorAll('[data-open]').forEach(el => { el.onclick = () => go('abfuelllos', {losId: el.dataset.open}); });
+  document.getElementById('btn-add-los').onclick = () => losForm(null, settings, lose, neuZeichnen);
+  const verdrahten = (wo) => {
+    wo.querySelectorAll('[data-open]').forEach(el => { el.onclick = () => go('abfuelllos', {losId: el.dataset.open}); });
+    wo.querySelectorAll('[data-heute]').forEach(el => { el.onclick = async (ev) => {
+      ev.stopPropagation();                      /* sonst öffnet der Klick den Eimer */
+      el.disabled = true;
+      try {
+        await api('PUT', './api/honey_lots/' + el.dataset.heute, {fillDay: todayInput(), status: 'active'});
+        showToast('Der Abfüller zeigt den Eimer heute an', 2500);
+        neuZeichnen();
+      } catch(err) { el.disabled = false; alert('Fehler: ' + err.message); }
+    }; });
+  };
+  verdrahten(app);
   app.querySelectorAll('[data-jahr]').forEach(el => { el.ontoggle = () => abfuellJahreOffen[el.open ? 'add' : 'delete'](el.dataset.jahr); });
-  app.querySelectorAll('[data-heute]').forEach(el => { el.onclick = async (ev) => {
-    ev.stopPropagation();                      /* sonst öffnet der Klick den Eimer */
-    el.disabled = true;
-    try {
-      await api('PUT', './api/honey_lots/' + el.dataset.heute, {fillDay: todayInput(), status: 'active'});
-      showToast('Der Abfüller zeigt den Eimer heute an', 2500);
-      neuZeichnen();
-    } catch(err) { el.disabled = false; alert('Fehler: ' + err.message); }
-  }; });
+  const suche = document.getElementById('abf-suche');
+  if (suche) suche.oninput = () => {
+    const text = suche.value.trim(), wo = document.getElementById('abf-treffer');
+    document.getElementById('abf-liste').hidden = !!text;
+    wo.hidden = !text;
+    const treffer = text ? abfuellSuche(lose, text) : [];
+    wo.innerHTML = treffer.length ? `<ul class="card-list">${treffer.map(l => karte(l, !oben.includes(l))).join('')}</ul>`
+      : '<p class="muted">Kein Eimer gefunden.</p>';
+    verdrahten(wo);
+  };
   document.getElementById('btn-add-sorte').onclick = () => sorteForm(null, neuZeichnen);
   app.querySelectorAll('[data-sorte]').forEach(el => { el.onclick = () => sorteForm(honigSorten(settings)[+el.dataset.sorte], neuZeichnen); });
   document.getElementById('btn-abf-adresse').onclick = async (ev) => {
@@ -4258,6 +4340,7 @@ async function renderAbfuellLos() {
           <button class="btn btn-ghost btn-sm" id="btn-edit-los" style="margin:0;width:auto;padding:.3rem .6rem">✏️ Bearbeiten</button>
         </div>
         <div class="muted" style="font-size:.85rem">${los.date?'Eimer vom '+fmtDate(los.date):'ohne Datum'}${los.buckets>1?` · ${los.buckets} Eimer`:''}${los.amountKg?` · ${esc(kgZahl(los.amountKg))} kg`:''}${los.waterPct?` · ${zahlText(los.waterPct, 1)} % Wasser`:''}</div>
+        ${mhdListe(los).map(e => `<div class="muted" style="font-size:.85rem">MHD ${mhdText(e)}</div>`).join('')}
         ${los.melitherm || los.warmed ? `<div class="muted" style="font-size:.85rem">${[los.melitherm && 'Melitherm eingesetzt', los.warmed && 'erwärmt: ' + esc(waermeListe(los).map(waermeText).join(' + '))].filter(Boolean).join(' · ')}</div>` : ''}
         <div style="margin-top:.5rem">${glaeser.length ? `<strong>${glaeserText(glaeser.length)}, ${kgText(los.filledG)}</strong>${los.amountKg?` · Rest ${kgText(los.amountKg*1000-los.filledG)}`:''}` : 'Noch nicht abgefüllt.'}</div>
         ${summen.map(s => `<div class="muted" style="font-size:.85rem">${s.soll} g: ${s.anzahl} × · Ø ${fmtNum(Math.round(s.schnitt*10)/10)} g (${s.min}–${s.max} g)${s.unter?` · <strong>${s.unter} unter Soll</strong>`:''}</div>`).join('')}
@@ -4280,8 +4363,8 @@ async function renderAbfuellLos() {
           <div class="badge">${g.weightG} g</div>
         </li>`).join('')}</ul>`).join('')}`;
 
-  document.getElementById('btn-edit-los').onclick = () => losForm(los, settings, neuZeichnen, () => { if (nav.view==='abfuelllos') go('abfuellung'); });
-  document.getElementById('btn-etiketten').onclick = () => etikettForm(los, settings);
+  document.getElementById('btn-edit-los').onclick = () => losForm(los, settings, lose, neuZeichnen, () => { if (nav.view==='abfuelllos') go('abfuellung'); });
+  document.getElementById('btn-etiketten').onclick = () => etikettForm(los, settings, neuZeichnen);
   const haken = [...app.querySelectorAll('[data-rein]')];
   haken.forEach(el => { el.onchange = async () => {
     haken.forEach(h => { h.disabled = true; });      /* nacheinander, sonst überholt ein Haken den anderen */
@@ -4428,11 +4511,15 @@ function versatzOptionen(wert, minus, plus) {
     `<option value="${mm}" ${mm===wert?'selected':''}>${mm ? Math.abs(mm).toFixed(1).replace('.', ',') + ' mm ' + (mm < 0 ? minus : plus) : 'nicht verschieben'}</option>`).join('');
 }
 const ortsListe = (settings, ...weitere) => [...new Set([...ETIKETT_ORTE, ...Object.values(etikettOrte(settings)), ...weitere])];
-function etikettForm(los, settings) {
+function etikettForm(los, settings, onSaved) {
   if (!los.honeyType) return alert('Bitte beim Eimer zuerst die Honigsorte eintragen.');
   const zuletzt = etikettOrte(settings)[los.honeyType], vorwahl = los.place || zuletzt;
   const orte = ortsListe(settings, ...(los.place ? [los.place] : []));
   const mhd = [[12, '+ 1 Jahr'], [18, '+ 1,5 Jahre'], [24, '+ 2 Jahre']].map(([m, text]) => ({text, tag: plusMonate(todayInput(), m)}));
+  /* Nachdruck: schon gedruckte MHD stehen oben. Vorgewählt nur eins von heute, sonst heute + 2 Jahre */
+  const gedruckt = mhdListe(los), mhdVorwahl = gedruckt.filter(e => e.druck === todayInput()).pop()?.mhd || mhd[2].tag;
+  const mhdOption = (tag, text) => `<option value="${esc(tag)}" ${tag===mhdVorwahl?'selected':''}>${text}</option>`;
+  const mhdNeu = mhd.filter(o => !gedruckt.some(e => e.mhd === o.tag)).map(o => mhdOption(o.tag, `${fmtDate(o.tag)} (heute ${o.text})`)).join('');
   const iphone = istIPhone(), versatz = etikettVersatz(settings), schrift = etikettPt(settings);
   const pdfAdresse = (ort, tag, rechts, runter, pt, was = 'etiketten.pdf') => {
     const z = etikettZeilen(los.honeyType, ort, tag);
@@ -4450,7 +4537,7 @@ function etikettForm(los, settings) {
   };
   const back = openModal('Etiketten drucken', `
     <label class="lbl">Mindestens haltbar bis</label>
-    <select class="inp" name="mhd">${mhd.map((o, i) => `<option value="${o.tag}" ${i===2?'selected':''}>${fmtDate(o.tag)} (heute ${o.text})</option>`).join('')}</select>
+    <select class="inp" name="mhd">${gedruckt.length ? `<optgroup label="Schon auf Gläsern (Nachdruck)">${gedruckt.map(e => mhdOption(e.mhd, mhdText(e))).join('')}</optgroup><optgroup label="Neu">${mhdNeu}</optgroup>` : mhdNeu}</select>
     <label class="lbl">Ort</label>
     <select class="inp" name="ort">${vorwahl?'':'<option value="">– bitte wählen –</option>'}${orte.map(o => `<option value="${esc(o)}" ${o===vorwahl?'selected':''}>${esc(o)}</option>`).join('')}<option value="*">Anderer Ort …</option></select>
     <input class="inp" name="ortNeu" type="text" maxlength="40" placeholder="Ort eingeben" style="margin-top:.4rem" hidden>
@@ -4470,20 +4557,17 @@ function etikettForm(los, settings) {
       if (iphone) { if (!await etikettenTeilen(() => pdfLaden(url))) return; }
       else if (!window.open(url, '_blank')) return alert('Bitte Pop-ups erlauben, um zu drucken.');
       close();
-      /* Der Ort gehört zum Eimer, damit er auch später noch richtig im Protokoll steht */
-      if (ort !== los.place) {
-        await api('PUT', './api/honey_lots/' + los.id, {place: ort});
-        los.place = ort;
-      }
+      /* Ort und MHD gehören zum Eimer, damit sie auch später noch richtig im Protokoll stehen */
+      const gemerkt = await etikettMerken(los.id, ort, data.mhd);
+      if (gemerkt.mhd) showToast(`MHD ${fmtDate(data.mhd)} beim Eimer gespeichert`, 2500);
       const neu = {};
       if (+data.rechts !== versatz.rechts || +data.runter !== versatz.runter)
         neu.etikettVersatz = JSON.stringify({rechts: +data.rechts, runter: +data.runter});
       if (+data.pt !== schrift) neu.etikettPt = data.pt;
       if (ort !== zuletzt)
         neu.etikettOrte = JSON.stringify({...etikettOrte(await apiGet('./api/settings')), [los.honeyType]: ort});
-      if (!Object.keys(neu).length) return;
-      await api('POST', './api/settings', neu);
-      Object.assign(settings, neu);
+      if (Object.keys(neu).length) await api('POST', './api/settings', neu);
+      onSaved();
     });
   back.querySelector('#m-save').textContent = 'Etiketten öffnen';
   const feld = (n) => back.querySelector(`[name="${n}"]`);
@@ -4562,10 +4646,10 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
     <h1>Abfüllprotokoll</h1>
     <div class="sub">gedruckt am ${heute}</div>
     <table class="kopf">
-      ${zeile('Losnummer', `<strong>${esc(losName(los))}</strong>`)}
+      ${zeile('Eimer-Kennung', `<strong>${esc(losName(los))}</strong>`)}
       ${zeile('Honigsorte', esc(los.honeyType||'–'))}
       ${zeile('Herkunft', esc(los.place||'') || '&nbsp;')}
-      ${zeile('MHD', '<div class="etikett">Etikett aufkleben</div>')}
+      ${zeile('Los / MHD', mhdListe(los).map(e => mhdText(e) + '<br>').join('') + '<div class="etikett">Etikett aufkleben</div>')}
       ${zeile('Eimer', los.buckets > 1 ? los.buckets : '')}
       ${zeile('Honig insgesamt', los.amountKg ? esc(kgZahl(los.amountKg)) + ' kg' : '')}
       ${zeile('Wassergehalt', los.waterPct ? zahlText(los.waterPct, 1) + ' %' : '')}

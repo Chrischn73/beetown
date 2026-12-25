@@ -12,9 +12,9 @@ def test_mhd_klebefeld_statt_glasangabe_und_eimerdatum():
         html = _js(BAUSTEINE, HILFEN + "return abfuellDruckHTML({lot:'ST 1',honeyType:'Sommertracht',date:'2025-06-12'},[],"
                    + nur_tag + ",'')")
         zeilen = re.findall(r"<tr><th>(.*?)</th><td>", html)
-        assert zeilen[:4] == ["Losnummer", "Honigsorte", "Herkunft", "MHD"]
+        assert zeilen[:4] == ["Eimer-Kennung", "Honigsorte", "Herkunft", "Los / MHD"]
         assert "Angabe auf dem Glas" not in html and "Datum auf dem Eimer" not in html
-        assert '<th>MHD</th><td><div class="etikett">' in html
+        assert '<th>Los / MHD</th><td><div class="etikett">' in html
         assert "<th>Herkunft</th><td>&nbsp;</td>" in html      # ohne Angabe zum Eintragen von Hand
 
 

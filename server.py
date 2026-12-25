@@ -561,6 +561,7 @@ SCHEMA = {
         Sp("warmTempC", "REAL", "0", "float", 0), Sp("warmMethod"),  # beide nur v2.9.77, seitdem warming
         Sp("warming"),  # Erwaermung je Methode als JSON-Text, baut und liest nur app.js (seit v2.9.78)
         Sp("place"),  # Ort wie auf dem Etikett, setzt auch der Etikettendruck (seit v2.9.79)
+        Sp("mhd"),  # MHD der gedruckten Etiketten als JSON-Text, baut und liest nur app.js (seit v2.9.82)
         Sp("cleaning"),  # Reinigung je Abfuelltag als JSON-Text, baut und liest nur app.js (seit v2.9.70)
     ],
     "honey_fillings": [
@@ -1253,7 +1254,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._ablehnen(403,"Schlüssel ungültig")
             _abfueller_zuletzt.update(zeit=now_iso(), version=(self.headers.get("X-Abfueller-Version") or "")[:20])
             if self.command=="GET" and path=="/api/abfueller/eimer":
-                # Eine Zeile je Los: Losnummer <Tab> Sorte. Einfach zu lesen fuer den ESP32.
+                # Eine Zeile je Los: Eimer-Kennung <Tab> Sorte. Einfach zu lesen fuer den ESP32.
                 # Nur heute angelegte oder fuer heute freigegebene Eimer ("Heute abfuellen").
                 zeilen=[f"{r['lot']}\t{r['honeyType'] or ''}\n" for r in con.execute(
                     "SELECT lot,honeyType FROM honey_lots WHERE status='active' AND lot<>'' AND fillDay=? "
@@ -1297,13 +1298,13 @@ class Handler(BaseHTTPRequestHandler):
         con.commit()
 
     def _los_pruefen(self, con, werte, rid=None):
-        """Losnummer und Sorte saeubern. Fehlertext, wenn es die Losnummer schon gibt."""
+        """Eimer-Kennung und Sorte saeubern. Fehlertext, wenn es die Kennung schon gibt."""
         if "honeyType" in werte: werte["honeyType"]=los_text(werte["honeyType"],SORTE_MAX_BYTES,"Sorte")
         if "lot" not in werte: return None
-        werte["lot"]=los_text(werte["lot"],LOS_MAX_BYTES,"Losnummer")
-        if not werte["lot"]: return "Bitte eine Losnummer eintragen"
+        werte["lot"]=los_text(werte["lot"],LOS_MAX_BYTES,"Eimer-Kennung")
+        if not werte["lot"]: return "Bitte eine Eimer-Kennung eintragen"
         if con.execute("SELECT 1 FROM honey_lots WHERE lot=? AND id<>?",(werte["lot"],rid or "")).fetchone():
-            return f"Die Losnummer „{werte['lot']}“ gibt es schon. Beim vorhandenen Eimer „Heute abfüllen“ antippen, dann zeigt ihn der Abfüller."
+            return f"Die Eimer-Kennung „{werte['lot']}“ gibt es schon. Beim vorhandenen Eimer „Heute abfüllen“ antippen, dann zeigt ihn der Abfüller."
         return None
 
     def serve_static(self, path):
