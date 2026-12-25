@@ -4046,7 +4046,7 @@ function losForm(existing, settings, onSaved, onDeleted) {
     <label class="lbl">Honigsorte</label>
     <select class="inp" name="honeyType">${optionen(existing ? existing.honeyType : sorten[0]?.name)}</select>
     <button type="button" class="btn btn-ghost btn-sm" id="los-neue-sorte" style="margin-top:.4rem">+ Neue Sorte</button>
-    <label class="lbl">Ort (wie auf dem Etikett, optional)</label>
+    <label class="lbl">Herkunft (Ort wie auf dem Etikett, optional)</label>
     <input class="inp" name="place" type="text" maxlength="40" list="los-orte" autocomplete="off" value="${esc(existing?.place||'')}">
     <datalist id="los-orte">${ortsListe(settings).map(o => `<option value="${esc(o)}">`).join('')}</datalist>
     <label class="lbl">Datum auf dem Eimer</label>
@@ -4555,7 +4555,7 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
     <table class="kopf">
       ${zeile('Losnummer', `<strong>${esc(losName(los))}</strong>`)}
       ${zeile('Honigsorte', esc(los.honeyType||'–'))}
-      ${zeile('Ort', esc(los.place||'') || '&nbsp;')}
+      ${zeile('Herkunft', esc(los.place||'') || '&nbsp;')}
       ${zeile('MHD', '<div class="etikett">Etikett aufkleben</div>')}
       ${zeile('Eimer', los.buckets > 1 ? los.buckets : '')}
       ${zeile('Honig insgesamt', los.amountKg ? esc(kgZahl(los.amountKg)) + ' kg' : '')}

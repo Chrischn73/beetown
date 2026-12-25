@@ -12,15 +12,15 @@ def test_mhd_klebefeld_statt_glasangabe_und_eimerdatum():
         html = _js(BAUSTEINE, HILFEN + "return abfuellDruckHTML({lot:'ST 1',honeyType:'Sommertracht',date:'2025-06-12'},[],"
                    + nur_tag + ",'')")
         zeilen = re.findall(r"<tr><th>(.*?)</th><td>", html)
-        assert zeilen[:4] == ["Losnummer", "Honigsorte", "Ort", "MHD"]
+        assert zeilen[:4] == ["Losnummer", "Honigsorte", "Herkunft", "MHD"]
         assert "Angabe auf dem Glas" not in html and "Datum auf dem Eimer" not in html
         assert '<th>MHD</th><td><div class="etikett">' in html
-        assert "<th>Ort</th><td>&nbsp;</td>" in html      # ohne Angabe zum Eintragen von Hand
+        assert "<th>Herkunft</th><td>&nbsp;</td>" in html      # ohne Angabe zum Eintragen von Hand
 
 
 @braucht_node
 def test_ort_steht_im_protokoll():
-    assert "<th>Ort</th><td>Musterdorf</td>" in _js(BAUSTEINE, HILFEN + "return abfuellDruckHTML({lot:'ST 1',place:'Musterdorf'},[],false,'')")
+    assert "<th>Herkunft</th><td>Musterdorf</td>" in _js(BAUSTEINE, HILFEN + "return abfuellDruckHTML({lot:'ST 1',place:'Musterdorf'},[],false,'')")
 
 
 def test_etikettendruck_setzt_nur_den_ort(app):
