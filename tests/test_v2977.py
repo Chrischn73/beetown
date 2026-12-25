@@ -61,7 +61,7 @@ def test_protokoll_melitherm_und_erwaermung():
     def zeilen(los):
         html = _js(BAUSTEINE + ["waermeListe", "waermeText"], HILFEN + f"return abfuellDruckHTML({los},[],false,'')")
         return [re.sub("<.*?>", "", re.search(f"<th>{t}</th><td>(.*?)</td>", html)[1]) for t in ("Melitherm", "Erwärmt")]
-    assert zeilen("{lot:'ST 1',melitherm:1,warmed:1,warmTempC:38.5,warmMethod:'Wärmeschrank'}") == ["✓ eingesetzt", "✓ Wärmeschrank: 38,5 °C"]
+    assert zeilen("{lot:'ST 1',melitherm:1,warmed:1,warmTempC:38.5,warmMethod:'Wärmeschrank'}") == ["✓ eingesetzt", "✓ Wärmeschrank: 38,5\u00a0°C"]
     assert zeilen("{lot:'ST 1'}") == [" eingesetzt", " ja"]          # leeres Kaestchen, auf Papier ankreuzbar
 
 

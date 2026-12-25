@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.80';
+const APP_VERSION = 'v2.9.81';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -4018,7 +4018,7 @@ function waermeLesen(erwaermt, eingaben) {
 }
 function waermeText(w) {
   const std = Math.floor(w.minuten / 60), min = w.minuten % 60;
-  return [`${w.womit}: ${String(w.grad).replace('.', ',')} °C`, [std && std + '\u00a0h', min && min + '\u00a0min'].filter(Boolean).join('\u00a0')].filter(Boolean).join(', ');
+  return [`${w.womit}: ${String(w.grad).replace('.', ',')}\u00a0°C`, [std && std + '\u00a0h', min && min + '\u00a0min'].filter(Boolean).join('\u00a0')].filter(Boolean).join(', ');
 }
 /* Auswahl für die Dauer, "–" = keine Angabe */
 const zahlOptionen = (bis, schritt, wert, einheit) => Array.from({length: bis / schritt + 1}, (_, i) => i * schritt).map(n =>
@@ -4519,6 +4519,8 @@ function etikettForm(los, settings) {
 /* Das iPhone druckt 1 CSS-Pixel als 1 Punkt: Aus 10,5 cm werden 14 cm (Ausdruck 24.12.2026).
    Mit drei Vierteln aller Maße kommt dieselbe Größe heraus wie am PC. */
 const dreiViertel = (css) => css.replace(/(\d+(?:\.\d+)?)(px|cm)\b/g, (_, n, einheit) => +(n * .75).toFixed(3) + einheit);
+/* Protokoll 5 % größer (seit v2.9.81), nur die Schrift, Klebefelder bleiben gleich */
+const schriftPlus5 = (css) => css.replace(/font-size:([\d.]+)px/g, (_, n) => `font-size:${+(n * 1.05).toFixed(2)}px`);
 function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
   const rein = reinigungLesen(los), vorherListe = REINIGUNG.filter(([, , vorher]) => vorher);
   /* Nicht abgehakt = leeres Kästchen, lässt sich auf dem Papier ankreuzen */
@@ -4529,7 +4531,7 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
   const tage = [...new Set(glaeser.map(g => (g.date||'').slice(0,10)).filter(Boolean))].sort();
   const zeile = (a, b) => b ? `<tr><th>${a}</th><td>${b}</td></tr>` : '';
   const zahl = (n) => fmtNum(Math.round(n*10)/10);
-  const regeln = `
+  const regeln = schriftPlus5(`
       body{font-family:Arial,sans-serif;margin:0;color:#000;font-size:11px}
       h1{font-size:18px;margin:0 0 .1cm 0} h2{font-size:13px;margin:.6cm 0 .2cm}
       .sub{color:#555;margin-bottom:.4cm}
@@ -4547,7 +4549,7 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
       .m{text-align:center} table.rein{page-break-inside:avoid}
       .kasten{display:inline-block;vertical-align:middle;width:12px;height:12px;border:1px solid #000;font-size:12px;line-height:12px;font-weight:700}
       .unterschrift{width:7cm;margin:2cm 0 0 auto;border-top:1px solid #000;padding-top:4px;text-align:center;page-break-inside:avoid}
-      .ende{page-break-inside:avoid}${IMKEREI_CSS}`;
+      .ende{page-break-inside:avoid}${IMKEREI_CSS}`);
   return `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Abfüllprotokoll ${esc(losName(los))}</title>
     <style>
       @page{margin:1.5cm 1cm 1.5cm 2cm}   /* links Platz zum Lochen */

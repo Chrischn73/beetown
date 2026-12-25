@@ -10,7 +10,7 @@ from test_v2965 import _js, braucht_node
 from test_v2967 import _los
 
 ALLE = ["glaeserVor", "glaeserNach", "abfuellerVor", "abfuellerNach", "eimerVor", "eimerNach"]
-BAUSTEINE = ["reinigungLesen", "abfuellSummen", "abfuellTage", "abfuellDruckHTML", "REINIGUNG", "REINIGUNG_IMMER", "reinigungAn", "IMKEREI_CSS"]
+BAUSTEINE = ["reinigungLesen", "abfuellSummen", "abfuellTage", "abfuellDruckHTML", "schriftPlus5", "REINIGUNG", "REINIGUNG_IMMER", "reinigungAn", "IMKEREI_CSS"]
 LEER = ["", "✓", "✓"] + [""] * 5      # Glaeser und Abfueller vorher sind immer abgehakt
 HILFEN = """for (const n of ['esc','losName','fmtNum','fmtDate','fmtDateTime','kgText','glaeserText','kgZahl']) globalThis[n]=x=>String(x&&x.lot||x);
 globalThis.DRUCK_FUSS=''; globalThis.istIPhone=()=>false;"""

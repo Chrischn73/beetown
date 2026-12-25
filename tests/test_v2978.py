@@ -34,10 +34,10 @@ def test_alte_angabe_aus_v2977_bleibt_lesbar():
 @braucht_node
 def test_text_und_protokoll():
     assert _js(["waermeText"], "return [0,5,60,1445].map(m=>waermeText({womit:'Wasserbad',grad:40.5,minuten:m}))") == [
-        "Wasserbad: 40,5 °C", "Wasserbad: 40,5 °C, 5\u00a0min", "Wasserbad: 40,5 °C, 1\u00a0h", "Wasserbad: 40,5 °C, 24\u00a0h\u00a05\u00a0min"]
+        "Wasserbad: 40,5\u00a0°C", "Wasserbad: 40,5\u00a0°C, 5\u00a0min", "Wasserbad: 40,5\u00a0°C, 1\u00a0h", "Wasserbad: 40,5\u00a0°C, 24\u00a0h\u00a05\u00a0min"]
     los = json.dumps({"lot": "ST 1", "warmed": 1, "warming": json.dumps([SCHRANK, BAD])})
     html = _js(BAUSTEINE + ["waermeListe", "waermeText"], HILFEN + f"return abfuellDruckHTML({los},[],false,'')")
-    assert "✓</span> Wärmeschrank: 38 °C, 24\u00a0h\u00a05\u00a0min<br>Wasserbad: 40,5 °C</td>" in html
+    assert "✓</span> Wärmeschrank: 38\u00a0°C, 24\u00a0h\u00a05\u00a0min<br>Wasserbad: 40,5\u00a0°C</td>" in html
 
 
 def test_speichern_und_backup(app):
