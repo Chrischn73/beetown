@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.78';
+const APP_VERSION = 'v2.9.79';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -4520,10 +4520,13 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
       table{border-collapse:collapse;width:100%}
       th,td{border:1px solid #999;padding:3px 6px;text-align:left;vertical-align:top}
       th{background:#f0f0f0} .r{text-align:right}
-      .oben{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.4cm;page-break-inside:avoid} .oben>div:first-child{flex:1 1 6cm}
-      .kopf th{width:2.9cm} .kopf td{overflow-wrap:break-word}
+      .oben{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.4cm;page-break-inside:avoid} .oben>div:first-child{flex:1 1 6cm;display:flex;flex-direction:column}
+      /* Tabelle und Klebefeld enden unten auf gleicher Höhe */
+      .kopf{margin-top:auto} .kopf th{width:2.9cm} .kopf td{overflow-wrap:break-word}
       /* Platz für den Zettel vom Eimer (9 × 9 cm), ringsum gut 7 mm für den Tesafilm */
-      .zettel{flex:none;box-sizing:border-box;width:10.5cm;height:10.5cm;border:1px dashed #999;color:#999;display:flex;align-items:center;justify-content:center;text-align:center}
+      .zettel{flex:none;box-sizing:border-box;width:10.5cm;min-height:10.5cm;border:1px dashed #999;color:#999;display:flex;align-items:center;justify-content:center;text-align:center}
+      /* Platz für ein Glasetikett (32 × 10 mm) */
+      .etikett{box-sizing:border-box;width:3.4cm;height:1.2cm;border:1px dashed #999;color:#999;display:flex;align-items:center;justify-content:center}
       tr{page-break-inside:avoid} thead{display:table-header-group}
       .m{text-align:center} table.rein{page-break-inside:avoid}
       .kasten{display:inline-block;width:12px;height:12px;border:1px solid #000;font-size:12px;line-height:12px;font-weight:700}
@@ -4542,9 +4545,8 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
     <div class="sub">gedruckt am ${heute}</div>
     <table class="kopf">
       ${zeile('Losnummer', `<strong>${esc(losName(los))}</strong>`)}
-      ${zeile('Angabe auf dem Glas', los.lot ? 'L ' + esc(los.lot) : '')}
       ${zeile('Honigsorte', esc(los.honeyType||'–'))}
-      ${zeile('Datum auf dem Eimer', los.date ? fmtDate(los.date) : '')}
+      ${zeile('MHD', '<div class="etikett">Etikett aufkleben</div>')}
       ${zeile('Eimer', los.buckets > 1 ? los.buckets : '')}
       ${zeile('Honig insgesamt', los.amountKg ? esc(kgZahl(los.amountKg)) + ' kg' : '')}
       ${zeile('Wassergehalt', los.waterPct ? zahlText(los.waterPct, 1) + ' %' : '')}
