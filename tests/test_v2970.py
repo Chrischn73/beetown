@@ -10,7 +10,7 @@ from test_v2965 import _js, braucht_node
 from test_v2967 import _los
 
 ALLE = ["glaeserVor", "glaeserNach", "abfuellerVor", "abfuellerNach", "eimerVor", "eimerNach"]
-BAUSTEINE = ["reinigungLesen", "abfuellSummen", "abfuellTage", "abfuellDruckHTML", "REINIGUNG", "IMKEREI_CSS"]
+BAUSTEINE = ["reinigungLesen", "abfuellSummen", "abfuellTage", "abfuellDruckHTML", "REINIGUNG", "ABSCHLUSS", "IMKEREI_CSS"]
 HILFEN = """for (const n of ['esc','losName','fmtNum','fmtDate','fmtDateTime','kgText','glaeserText','kgZahl']) globalThis[n]=x=>String(x&&x.lot||x);
 globalThis.DRUCK_FUSS=''; globalThis.istIPhone=()=>false;"""
 
@@ -46,7 +46,7 @@ def test_migration_alter_bestand(app):
 @braucht_node
 def test_protokoll_zeigt_haken_je_tag_und_leere_kaesten():
     html = _druck(json.dumps({"2026-12-23": ALLE, "2026-12-24": ["abfuellerVor"]}), ["2026-12-23", "2026-12-24", "2026-12-24"])
-    assert _kaesten(html) == {"2026-12-23": ["✓"] * 6, "2026-12-24": ["", "", "✓", "", "", ""]}
+    assert _kaesten(html) == {"2026-12-23": ["✓"] * 5, "2026-12-24": ["", "", "✓", "", ""]}
     assert html.count('<div class="zettel">') == 1
     assert html.count("Datum, Unterschrift") == 1 and html.index("Alle Gläser") < html.index("Datum, Unterschrift")
 
@@ -54,7 +54,7 @@ def test_protokoll_zeigt_haken_je_tag_und_leere_kaesten():
 @braucht_node
 def test_ohne_oder_mit_kaputten_angaben_nur_leere_kaesten():
     for c in (None, "", "kaputt", "[]", "null"):
-        assert _kaesten(_druck(c, ["2026-12-24", ""])) == {"2026-12-24": [""] * 6, "unbekannt": [""] * 6}, c
+        assert _kaesten(_druck(c, ["2026-12-24", ""])) == {"2026-12-24": [""] * 5, "unbekannt": [""] * 5}, c
 
 
 @braucht_node

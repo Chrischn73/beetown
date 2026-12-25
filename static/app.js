@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.79';
+const APP_VERSION = 'v2.9.80';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -3931,8 +3931,11 @@ function abfuellTage(glaeser) {
   return Object.keys(je).sort((a, b) => !a ? -1 : !b ? 1 : b.localeCompare(a)).map(tag => ({tag, glaeser: je[tag]}));
 }
 
-/* Reinigung je Abfülltag (seit v2.9.70): honey_lots.cleaning = {"JJJJ-MM-TT": ["glaeserVor", …]} */
-const REINIGUNG = [['glaeser', 'Gläser'], ['abfueller', 'Abfüller'], ['eimer', 'Eimer']];
+/* Reinigung je Abfülltag (seit v2.9.70): honey_lots.cleaning = {"JJJJ-MM-TT": ["glaeserVor", …], "abschluss": ["letzte", …]}.
+   Der Eimer hat kein Vorher, da ist schon Honig drin. */
+const REINIGUNG = [['glaeser', 'Gläser', true], ['abfueller', 'Abfüller', true], ['eimer', 'Eimer', false]];
+/* Einmal je Eimer, nicht je Abfülltag (seit v2.9.80) */
+const ABSCHLUSS = [['letzte', 'Letzte Abfüllung'], ['geraet', 'Abfüller/Eimer gereinigt'], ['melitherm', 'Melitherm gereinigt'], ['spuele', 'Spüle gereinigt']];
 function reinigungLesen(los) {
   try { const o = JSON.parse(los.cleaning); if (o && typeof o === 'object' && !Array.isArray(o)) return o; } catch(_) {}
   return {};
@@ -3941,8 +3944,12 @@ function reinigungHTML(los, tag) {
   const an = reinigungLesen(los)[tag] || [];
   const haken = (k, wann) => `<td><input type="checkbox" data-rein="${k}" data-tag="${esc(tag)}" aria-label="${wann}" ${an.includes(k)?'checked':''}></td>`;
   return `<table class="reinigung"><thead><tr><th>Gereinigt</th><th>vorher</th><th>danach</th></tr></thead><tbody>
-    ${REINIGUNG.map(([k, name]) => `<tr><td>${name}</td>${haken(k+'Vor', name+' vorher gereinigt')}${haken(k+'Nach', name+' danach gereinigt')}</tr>`).join('')}
+    ${REINIGUNG.map(([k, name, vorher]) => `<tr><td>${name}</td>${vorher ? haken(k+'Vor', name+' vorher gereinigt') : '<td></td>'}${haken(k+'Nach', name+' danach gereinigt')}</tr>`).join('')}
   </tbody></table>`;
+}
+function abschlussHTML(los) {
+  const an = reinigungLesen(los).abschluss || [];
+  return ABSCHLUSS.map(([k, name]) => `<label class="check-item" style="margin-bottom:.4rem"><input type="checkbox" data-rein="${k}" data-tag="abschluss" ${an.includes(k)?'checked':''}><span>${name}</span></label>`).join('');
 }
 /* Frisch laden, damit Haken von einem zweiten Gerät erhalten bleiben */
 async function reinigungSpeichern(losId, tag, punkt, an) {
@@ -4259,6 +4266,7 @@ async function renderAbfuellLos() {
     </div>
     <button class="btn btn-ghost" id="btn-etiketten" style="margin-bottom:.4rem">🏷 Etiketten drucken</button>
     ${glaeser.length ? '<button class="btn btn-primary" id="btn-print-los" style="margin-bottom:.4rem">🖨 Abfüllprotokoll drucken</button>' : ''}
+    ${vorab || glaeser.length ? `<h2 class="section-h">Abschluss</h2>${abschlussHTML(los)}` : ''}
     ${vorab ? `<h2 class="section-h">${fmtDate(los.fillDay)} · noch keine Gläser</h2>${reinigungHTML(los, los.fillDay)}` : ''}
     ${tage.map((t, i) => `
       <h2 class="section-h">${t.tag ? fmtDate(t.tag) : 'Zeit unbekannt'} · ${glaeserText(t.glaeser.length)}</h2>
@@ -4538,7 +4546,8 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
       .etikett{box-sizing:border-box;width:3.4cm;height:1.2cm;border:1px dashed #999;color:#999;display:flex;align-items:center;justify-content:center}
       tr{page-break-inside:avoid} thead{display:table-header-group}
       .m{text-align:center} table.rein{page-break-inside:avoid}
-      .kasten{display:inline-block;width:12px;height:12px;border:1px solid #000;font-size:12px;line-height:12px;font-weight:700}
+      .kasten{display:inline-block;vertical-align:middle;width:12px;height:12px;border:1px solid #000;font-size:12px;line-height:12px;font-weight:700}
+      .abschluss{display:flex;flex-wrap:wrap;gap:.2cm .8cm;margin-top:.3cm;page-break-before:avoid;page-break-inside:avoid}
       .unterschrift{width:7cm;margin:2cm 0 0 auto;border-top:1px solid #000;padding-top:4px;text-align:center;page-break-inside:avoid}
       .ende{page-break-inside:avoid}${IMKEREI_CSS}`;
   return `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Abfüllprotokoll ${esc(losName(los))}</title>
@@ -4573,10 +4582,11 @@ function abfuellDruckHTML(los, glaeser, nurTag, kopf) {
     ${abfuellSummen(glaeser).map(s => `<tr><td>${s.soll} g</td><td class="r">${s.anzahl}</td><td class="r">${kgText(s.summe)}</td><td class="r">${zahl(s.schnitt)} g</td><td class="r">${s.min} g</td><td class="r">${s.max} g</td><td class="r">${s.unter}</td><td class="r">${s.dauer?Math.round(s.dauer)+' s':'–'}</td></tr>`).join('')}
     </tbody></table>
     <h2>Reinigung</h2>
-    <table class="rein"><thead><tr><th rowspan="2">Abfülltag</th>${REINIGUNG.map(([, name]) => `<th class="m" colspan="2">${name}</th>`).join('')}</tr>
-      <tr>${REINIGUNG.map(() => '<th class="m">vorher</th><th class="m">danach</th>').join('')}</tr></thead><tbody>
-    ${abfuellTage(glaeser).reverse().map(({tag}) => `<tr><td>${tag ? fmtDate(tag) : 'unbekannt'}</td>${REINIGUNG.map(([k]) => kasten(tag, k+'Vor') + kasten(tag, k+'Nach')).join('')}</tr>`).join('')}
+    <table class="rein"><thead><tr><th rowspan="2">Abfülltag</th>${REINIGUNG.map(([, name, vorher]) => `<th class="m" colspan="${vorher ? 2 : 1}">${name}</th>`).join('')}</tr>
+      <tr>${REINIGUNG.map(([, , vorher]) => (vorher ? '<th class="m">vorher</th>' : '') + '<th class="m">danach</th>').join('')}</tr></thead><tbody>
+    ${abfuellTage(glaeser).reverse().map(({tag}) => `<tr><td>${tag ? fmtDate(tag) : 'unbekannt'}</td>${REINIGUNG.map(([k, , vorher]) => (vorher ? kasten(tag, k+'Vor') : '') + kasten(tag, k+'Nach')).join('')}</tr>`).join('')}
     </tbody></table>
+    <div class="abschluss">${ABSCHLUSS.map(([k, name]) => `<span>${haken((rein.abschluss||[]).includes(k))} ${name}</span>`).join('')}</div>
     <h2>Alle Gläser</h2>
     <table><thead><tr><th class="r">Lfd.</th><th class="r">Glas-Nr.</th><th>Zeit</th><th class="r">Soll</th><th class="r">Ist</th><th class="r">Abweichung</th><th>Glas</th><th class="r">Füllzeit</th><th>Hinweis</th></tr></thead><tbody>
     ${glaeser.map((g, i) => { const ab = g.weightG - g.targetG; return `<tr><td class="r">${i+1}</td><td class="r">${g.nr}</td><td>${g.date?fmtDateTime(g.date):'unbekannt'}</td><td class="r">${g.targetG} g</td><td class="r">${g.weightG} g</td><td class="r">${ab>0?'+':ab<0?'−':''}${Math.abs(ab)} g</td><td>${esc(g.glass||'')}</td><td class="r">${g.durationS} s</td><td>${esc(g.notes||'')}</td></tr>`; }).join('')}
