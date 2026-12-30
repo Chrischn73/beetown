@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.83';
+const APP_VERSION = 'v2.9.84';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -893,14 +893,16 @@ function parseHR(colony) {
   try { return JSON.parse(colony.honigRaeume || '[]'); } catch(_) { return []; }
 }
 /* Honigraeume am Volk nach dem Speichern/Loeschen eines Eintrags. alt: was der Eintrag bisher
-   angelegt hatte, neu: was er jetzt angibt. Neue kommen nach oben (Listenanfang). */
+   angelegt hatte, neu: was er jetzt angibt. Neue kommen nach oben (Listenanfang).
+   Nummer '--' = ohne Nummer: Davon darf ein Volk mehrere haben, zugeordnet wird uebers Datum. */
 function hrNachEintrag(hrs, alt, neu) {
+  const nrVon = h=>h.nr||'--';
   const gleich = !!alt && !!neu && alt.nr===neu.nr;
   if(gleich && alt.date===neu.date) return {hrs, geaendert:false};
-  const i = alt ? hrs.findIndex(h=>h.nr===alt.nr && h.date===alt.date) : -1;
+  const i = alt ? hrs.findIndex(h=>nrVon(h)===alt.nr && h.date===alt.date) : -1;
   const liste = hrs.slice();
   if(gleich){ if(i>=0) liste[i] = {...liste[i], date:neu.date}; return {hrs:liste, geaendert:i>=0}; }
-  const schonDa = !!neu && hrs.some(h=>h.nr===neu.nr);
+  const schonDa = !!neu && neu.nr!=='--' && hrs.some(h=>h.nr===neu.nr);
   if(i>=0) liste.splice(i, 1, ...(neu && !schonDa ? [neu] : []));
   else if(neu && !schonDa){
     if(liste.length>=5) return {hrs, geaendert:false, voll:true};
@@ -3101,9 +3103,10 @@ function entryForm(colonyId, existing, colony, allEntries) {
   /* Stammt das am Volk stehende Gewicht von diesem Eintrag? */
   const gewichtVonHier = !!existing && !!colony && !!existingExtra.gewicht && colony.currentWeightDate===existing.date
     && parseFloat(colony.currentWeight)===parseFloat(existingExtra.gewicht);
-  /* Honigraum, den dieser Eintrag am Volk angelegt hat (nicht, wenn ihn im selben Jahr ein zweiter nennt) */
-  const hrAlt = existing?.entryHrNr && !(allEntries||[]).some(e=>e.id!==existing.id && e.entryHrNr===existing.entryHrNr
-      && (e.date||'').slice(0,4)===(existing.date||'').slice(0,4))
+  /* Honigraum, den dieser Eintrag am Volk angelegt hat (nicht, wenn ihn im selben Jahr ein zweiter nennt;
+     ohne Nummer hat jeder Eintrag seinen eigenen) */
+  const hrAlt = existing?.entryHrNr && !(existing.entryHrNr!=='--' && (allEntries||[]).some(e=>e.id!==existing.id && e.entryHrNr===existing.entryHrNr
+      && (e.date||'').slice(0,4)===(existing.date||'').slice(0,4)))
     ? {nr:existing.entryHrNr, date:existing.date} : null;
   /* Ebenso Demaree- und Block-Stufe. Wird die Aktion entfernt, gilt wieder die Stufe davor
      (bei Stufe 1 oder ohne aelteren Eintrag: kein Verfahren). Ein beendetes Demaree bleibt, wie es ist. */
@@ -3284,7 +3287,7 @@ function entryForm(colonyId, existing, colony, allEntries) {
         /* Nummer unveraendert und nicht (allein) von hier: nichts anlegen, der Honigraum kann laengst geerntet sein */
         const hrGleich = !!existing && !hrAlt && entryHrNr===(existing.entryHrNr||'');
         const hrStand = hrNachEintrag(parseHR(colony), hrAlt, entryHrNr && !hrGleich ? {nr:entryHrNr, date:entryDate} : null);
-        if(hrStand.voll) showToast(`⚠ Honigraum ${entryHrNr} nicht am Volk eingetragen: Es hat schon 5 Honigräume.`, 0);
+        if(hrStand.voll) showToast(`⚠ Honigraum ${entryHrNr==='--'?'ohne Nummer':entryHrNr} nicht am Volk eingetragen: Es hat schon 5 Honigräume.`, 0);
         if(hrStand.geaendert){ colonyUpdate.honigRaeume = JSON.stringify(hrStand.hrs); needsUpdate = true; }
         if(needsUpdate) await putColony(colony, colonyUpdate);
       }
@@ -3398,11 +3401,14 @@ function entryForm(colonyId, existing, colony, allEntries) {
 
   const hrBtn=document.getElementById('btn-hr');
   if(hrBtn) hrBtn.onclick=()=>{
-    openModal('Honigraum',`
+    const setzeHr=(nr,close)=>{ entryHrNr=nr; hrBtn.textContent = nr ? '🍯 HR '+nr : '🍯 + HR'; hrBtn.classList.toggle('on',!!nr); close(); return Promise.resolve(); };
+    const hrModal=openModal('Honigraum',`
       <label class="lbl">HR-Nummer</label>
-      <input class="inp" name="hrNr" type="text" maxlength="2" placeholder="-- = keiner" value="${esc(entryHrNr||'')}">
-      <p class="muted">Leer lassen = kein HR für diesen Eintrag</p>`,
-      (data,close)=>{ entryHrNr=data.hrNr.trim().replace(/^-+$/,''); hrBtn.textContent = entryHrNr ? '🍯 HR '+entryHrNr : '🍯 + HR'; hrBtn.classList.toggle('on',!!entryHrNr); close(); return Promise.resolve(); },null);
+      <input class="inp" name="hrNr" type="text" maxlength="2" placeholder="--" value="${entryHrNr==='--'?'':esc(entryHrNr)}">
+      <p class="muted">Leer lassen = Honigraum ohne Nummer</p>`,
+      (data,close)=>setzeHr(data.hrNr.trim().replace(/^-*$/,'--'),close),
+      entryHrNr ? (close)=>setzeHr('',close) : null);
+    if(entryHrNr) hrModal.querySelector('#m-del').textContent='Kein Honigraum';
   };
   const demBtn=document.getElementById('btn-demaree');
   if(demBtn) demBtn.onclick=()=>{ demareeActionVal=demareeActionVal?'':(existing?.demareeAction||String(nextStage)); demBtn.classList.toggle('on',!!demareeActionVal); };

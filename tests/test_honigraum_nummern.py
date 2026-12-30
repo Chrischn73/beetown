@@ -24,3 +24,26 @@ def test_nummern_folgen_der_einstellung(an, text):
     assert "🍯 2" in badge and 'class="all-badge all-hr"' in badge
     assert ("hr-nrs" in badge) is an
     assert leer == ""
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node fehlt")
+def test_honigraum_ohne_nummer():
+    with open(APP_JS, encoding="utf-8") as f:
+        code = re.search(r"function hrNachEintrag[\s\S]*?\n}", f.read()).group(0)
+
+    def f(hrs, alt, neu):
+        js = f"{code}; console.log(JSON.stringify(hrNachEintrag({json.dumps(hrs)},{json.dumps(alt)},{json.dumps(neu)})))"
+        return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+
+    mai, juni = {"nr": "--", "date": "2026-05-01"}, {"nr": "--", "date": "2026-06-01"}
+    nr5 = {"nr": "05", "date": "2026-05-01"}
+    assert f([], None, mai)["hrs"] == [mai]
+    assert f([mai], None, juni)["hrs"] == [juni, mai]                      # mehrere ohne Nummer
+    assert f([mai], None, mai)["hrs"] == [mai, mai]                        # auch am selben Tag
+    assert f([juni, mai], mai, None)["hrs"] == [juni]                      # nur der eigene geht
+    assert f([mai, mai], mai, None)["hrs"] == [mai]
+    assert f([juni, mai], mai, mai)["geaendert"] is False
+    assert f([juni], mai, mai)["geaendert"] is False                       # laengst geerntet
+    assert f([juni, mai], mai, nr5)["hrs"] == [juni, nr5]                  # Nummer nachgetragen
+    assert f([juni, nr5], nr5, mai)["hrs"] == [juni, mai]
+    assert f([{"nr": "", "date": "2026-05-01"}], mai, None)["hrs"] == []   # Nummer im Volk geleert
