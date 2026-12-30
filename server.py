@@ -2044,7 +2044,7 @@ class Handler(BaseHTTPRequestHandler):
              "settings":rows(con,"SELECT * FROM settings")}
 
     def api_restore(self, con, body, fotos_defekt=0):
-        if body.get("app")!="imkerei": return self._err(400,"Keine gültige Backup-Datei")
+        if not isinstance(body,dict) or body.get("app")!="imkerei": return self._err(400,"Keine gültige Backup-Datei")
         # Der Schalter fuer den Passwortschutz gehoert zu DIESER Installation,
         # nicht zu den Daten: ein Backup, in dem er aus war, darf den Schutz
         # beim Einspielen nicht still abschalten (seit v2.9.61).

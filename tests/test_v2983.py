@@ -345,3 +345,23 @@ def test_volksnamen_ueberall_numerisch_sortiert():
     with open(os.path.join(os.path.dirname(SETUP), "static", "app.js"), encoding="utf-8") as f:
         code = f.read()
     assert not re.search(r"\b(a|b)\.(name|colonyName)\.localeCompare\([^)]*'de'\)", code)
+
+
+@braucht_node
+def test_suche_dezimalpunkt_und_komma():
+    blobs = [["Fütterung: Sirup 2,5 L"], ["Fütterung: Sirup 25 L"], ["Datum: 12.05.2026"]]
+    f = lambda q: _js(["sucheTrifft"], f"return {json.dumps(blobs)}.map(b=>sucheTrifft(b,{json.dumps(q)}))")  # noqa: E731
+    assert f("2,5") == f("2.5") == f("Fütterung: 2.5") == [True, False, False]
+    assert f("12.05") == [False, False, True]
+
+
+@braucht_node
+def test_zahlenfelder_in_grenzen():
+    f = lambda *a: _js(["zahlInGrenzen"], f"return zahlInGrenzen(...{json.dumps(a)})")  # noqa: E731
+    assert [f(w, "1", "30", "") for w in ("0", "-3", "11", "99", "2.4", "x")] == ["1", "1", "11", "30", "2", ""]
+    assert [f(w, "0", "", "0.1") for w in ("-1", "44.5", "900")] == ["0", "44.5", "900"]
+
+
+def test_restore_lehnt_andere_json_formen_ab(app):
+    for body in ([1, 2], "text", 5):
+        assert app.request("POST", "/api/restore", body)[0] == 400, body

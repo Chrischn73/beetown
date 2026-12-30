@@ -379,6 +379,17 @@ function autoKommaWeight(str) {
   if(s.length === 3 || s.length === 4) return s.slice(0,2) + ',' + s.slice(2);
   return s;
 }
+/* Dezimalpunkt gespeicherter Werte fuer die Anzeige - ohne zu runden */
+const mitKomma = (v) => String(v==null?'':v).replace('.',',');
+/* Eingabe eines Zahlenfelds auf min/max begrenzen; ohne Nachkommaschritt auf ganze Zahlen */
+function zahlInGrenzen(wert, min, max, schritt) {
+  let n = parseFloat(wert);
+  if(isNaN(n)) return '';
+  if(!(parseFloat(schritt)%1)) n = Math.round(n);
+  if(min!=='' && n < parseFloat(min)) n = parseFloat(min);
+  if(max!=='' && n > parseFloat(max)) n = parseFloat(max);
+  return n===parseFloat(wert) ? String(wert) : String(n);
+}
 function fmtNum(n) {
   return (Math.round(n*10)/10).toString().replace('.',',');
 }
@@ -1158,7 +1169,7 @@ async function renderRequeue() {
       ${rows.length ? `<ul class="rq-list">${rows.map(r=>`
         <li class="card rq-row ${r.item?.done?'rq-done':''}">
           <div class="rq-main" data-rq-open="${r.id}">
-            <div class="card-title">${esc(r.c.name)} <span class="card-sub" style="display:inline">· ${esc(r.c._apiaryName||'')}</span></div>
+            <div class="card-title">${esc(r.c.name)} <span class="card-sub rq-apiary">· ${esc(r.c._apiaryName||'')}</span></div>
             <div class="rq-reasons">
               ${REQUEUE_CRITERIA.filter(k=>r.crit[k.key]).map(k=>`<span class="obs-chip rq-chip">${esc(k.label)} ${r.crit[k.key].length}×: ${r.crit[k.key].map(fmtDateShort).join(', ')}</span>`).join('')}
               ${r.item?.manual?`<span class="obs-chip rq-chip rq-chip-manual">✎ ${esc(r.item.manual.reason)}</span>`:''}
@@ -1553,7 +1564,7 @@ function obsChipsHTML(obs, extraData) {
   });
   if(extraData?.fuetterType){
     let fl = `🍯 ${extraData.fuetterType}`;
-    if(extraData.fuetterMenge) fl += ` · ${extraData.fuetterMenge} L`;
+    if(extraData.fuetterMenge) fl += ` · ${mitKomma(extraData.fuetterMenge)} L`;
     chips.push(`<span class="obs-chip obs-chip-action">${esc(fl)}</span>`);
   }
   if(extraData?.gewicht){
@@ -2158,8 +2169,10 @@ function ladeSuchDaten() {
 function sucheTrifft(teile, query) {
   const klein = teile.map((t)=>t.toLowerCase()), felder = [];
   const frei = query.toLowerCase().replace(/(^|\s)([a-zäöüß][a-zäöüß-]*:)\s*(\S*)/g, (_,v,feld,wert)=>{ felder.push([feld,wert]); return ' '; });
-  return frei.split(/\s+/).filter(Boolean).every((w)=>klein.some((t)=>t.includes(w)))
-    && felder.every(([feld,wert])=>klein.some((t)=>{ const pos=t.indexOf(feld); return pos>=0 && t.slice(pos+feld.length).includes(wert); }));
+  /* "2.5" findet auch "2,5" */
+  const drin = (t,w)=>t.includes(w) || (/^\d+\.\d+$/.test(w) && t.includes(w.replace('.',',')));
+  return frei.split(/\s+/).filter(Boolean).every((w)=>klein.some((t)=>drin(t,w)))
+    && felder.every(([feld,wert])=>klein.some((t)=>{ const pos=t.indexOf(feld); return pos>=0 && drin(t.slice(pos+feld.length),wert); }));
 }
 function performSearch(query, daten) {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -2212,8 +2225,8 @@ function performSearch(query, daten) {
       e.strength && e.strength!=='---' ? 'Volksstärke: '+e.strength : '',
       e.food && e.food!=='---' ? 'Futter: '+e.food : '',
       obsLabels.join(', '),
-      extra.gewicht ? 'Gewicht: '+extra.gewicht+' kg' : '',
-      extra.fuetterType ? 'Fütterung: '+extra.fuetterType+(extra.fuetterMenge?' '+extra.fuetterMenge+' L':'') : '',
+      extra.gewicht ? 'Gewicht: '+mitKomma(extra.gewicht)+' kg' : '',
+      extra.fuetterType ? 'Fütterung: '+extra.fuetterType+(extra.fuetterMenge?' '+mitKomma(extra.fuetterMenge)+' L':'') : '',
       extra.wabenPositions && extra.wabenPositions.length ? wabeBtnLabel(extra.wabenPositions) : '',
       ...OBS_SELECT_CONFIG.map((cfg)=> extra[cfg.field] ? obsSelectLabel(cfg,extra[cfg.field]) : ''),
       e.demareeAction ? 'Demaree Stufe '+e.demareeAction : '',
@@ -2810,6 +2823,8 @@ async function colonyForm(apiaryId, existing) {
         showToast('Oxalsäure-Block: Startdatum fehlte, '+fmtDate(data.oxalBlockStartAt)+' eingetragen', 5000);
       }
       if(data.oxalBlockStage && !data.oxalBlockLastAt) data.oxalBlockLastAt = data.oxalBlockStartAt;
+      /* Stufe geleert: Der Block ist zurueckgenommen, seine Daten gehoeren dazu */
+      if(!data.oxalBlockStage && existing?.oxalBlockStage) data.oxalBlockStartAt = data.oxalBlockLastAt = '';
       if(existing){
         // existing als Basis – verhindert dass Felder wie requeueFlag etc. verloren gehen
         const payload = {...existing, ...data};
@@ -2817,6 +2832,10 @@ async function colonyForm(apiaryId, existing) {
         if(String(data.currentWeight||'')!==String(existing.currentWeight||''))
           payload.currentWeightDate = data.currentWeight ? todayInput() : '';
         await putColony(existing, payload);
+        /* Block von Hand geaendert: Die Erinnerung an die naechste Stufe zieht mit */
+        if(['oxalBlockStage','oxalBlockStartAt','oxalBlockLastAt'].some(f=>(payload[f]||'')!==(existing[f]||'')))
+          await scheduleOxalBlockReminder(payload, payload.oxalBlockLastAt,
+            oxalBlockInfo(payload)?.done ? 0 : parseInt(payload.oxalBlockStage)||0);
       } else {
         await api('POST','./api/colonies',{...data,neueId:neu,apiaryId,
           currentWeightDate:data.currentWeight?todayInput():'',createdAt:new Date().toISOString()});
@@ -3087,7 +3106,7 @@ function entryForm(colonyId, existing, colony, allEntries) {
       && (e.date||'').slice(0,4)===(existing.date||'').slice(0,4))
     ? {nr:existing.entryHrNr, date:existing.date} : null;
   /* Ebenso Demaree- und Block-Stufe. Wird die Aktion entfernt, gilt wieder die Stufe davor
-     (bei Stufe 1: kein Verfahren). Ein beendetes Demaree bleibt, wie es ist. */
+     (bei Stufe 1 oder ohne aelteren Eintrag: kein Verfahren). Ein beendetes Demaree bleibt, wie es ist. */
   const demareeVonHier = !!existing?.demareeAction && !!colony?.demareeStage && !colony.demareeEndedAt
     && String(colony.demareeStage)===String(existing.demareeAction) && colony.demareedAt===existing.date;
   const blockVonHier = !!existing?.oxalBlockAction && !!colony?.oxalBlockStage
@@ -3095,17 +3114,21 @@ function entryForm(colonyId, existing, colony, allEntries) {
   const stufeDavor = (feld, ab) => {
     const stufe = parseInt(existing[feld])||1;
     const vorher = neuesterMit(e=>e[feld] && parseInt(e[feld])<=stufe && e.date<=existing.date && e.date>=(ab||''));
-    return {stufe: stufe>1 ? String(vorher?.[feld] || stufe-1) : '', datum: vorher?.date || ''};
+    return {stufe: stufe>1 && vorher ? String(vorher[feld]) : '', datum: vorher?.date || ''};
   };
   const demareeZurueck = (upd) => {
     const {stufe, datum} = stufeDavor('demareeAction', existing.date && addDays(existing.date,-60)); // nicht das Verfahren vom Vorjahr
-    upd.demareeStage = stufe; upd.demareedAt = stufe ? (datum || colony.demareedAt) : '';
+    upd.demareeStage = stufe; upd.demareedAt = datum;
+    if(!stufe && parseInt(existing.demareeAction)>1) showToast('Demaree am Volk entfernt: Für eine frühere Stufe gibt es keinen Eintrag.', 6000);
   };
   /* Erinnerung an die naechste Stufe neu setzen; ist der Block (auch mit dem neuen Stand) vorbei, nur aufraeumen */
   const blockErinnerung = (upd) => scheduleOxalBlockReminder(colony, upd.oxalBlockLastAt,
     oxalBlockInfo(upd)?.done ? 0 : parseInt(upd.oxalBlockStage)||0);
   const blockZurueck = (upd) => {
-    const {stufe, datum} = stufeDavor('oxalBlockAction', colony.oxalBlockStartAt);
+    let {stufe, datum} = stufeDavor('oxalBlockAction', colony.oxalBlockStartAt);
+    /* Beginn am Volk liegt vor diesem Eintrag: Die Stufen davor sind von Hand gesetzt und bleiben */
+    const nr = parseInt(existing.oxalBlockAction)||1;
+    if(!stufe && nr>1 && colony.oxalBlockStartAt && colony.oxalBlockStartAt < existing.date) stufe = String(nr-1);
     upd.oxalBlockStage = stufe;
     upd.oxalBlockLastAt = stufe ? (datum || colony.oxalBlockStartAt) : '';
     if(!stufe) upd.oxalBlockStartAt = '';
@@ -3232,7 +3255,8 @@ function entryForm(colonyId, existing, colony, allEntries) {
           const anderes = neuesterMit(e=>(e.obs||[]).includes(obsKey))?.date || '';
           /* nachgetragener aelterer Eintrag: das neuere Datum am Volk bleibt */
           if(isOn && !wasOn){ if(!(colony[fieldName]>entryDate)){ colonyUpdate[fieldName] = entryDate; needsUpdate = true; } }
-          else if(isOn && dateChanged && fromThisEntry){ colonyUpdate[fieldName] = anderes>entryDate ? anderes : entryDate; needsUpdate = true; }
+          /* von hier, oder durch die Korrektur (z. B. falsches Jahr) jetzt der neueste */
+          else if(isOn && dateChanged && (fromThisEntry || (colony[fieldName] && entryDate>colony[fieldName]))){ colonyUpdate[fieldName] = anderes>entryDate ? anderes : entryDate; needsUpdate = true; }
           else if(!isOn && fromThisEntry){ colonyUpdate[fieldName] = anderes; needsUpdate = true; }
         };
         syncDateField(entryWeiselprobe,  'weiselprobe',  'weiselprobeDate');
@@ -5488,8 +5512,8 @@ async function renderSirupCalc() {
     histEl.innerHTML = list.length===0 ? '<li class="card muted" style="justify-content:center">Noch keine Berechnungen</li>' : list.map(h=>{
       const ratioLabel = SIRUP_RATIOS[h.ratio]?.label || h.ratio;
       const desc = h.mode==='target'
-        ? `Ziel ${esc(h.inputValue)} L → ${esc(h.sugar)} kg Zucker + ${esc(h.water)} L Wasser`
-        : `${esc(h.inputValue)} kg Zucker → ${esc(h.water)} L Wasser = ${esc(h.result)} L Sirup`;
+        ? `Ziel ${esc(mitKomma(h.inputValue))} L → ${esc(mitKomma(h.sugar))} kg Zucker + ${esc(mitKomma(h.water))} L Wasser`
+        : `${esc(mitKomma(h.inputValue))} kg Zucker → ${esc(mitKomma(h.water))} L Wasser = ${esc(mitKomma(h.result))} L Sirup`;
       return `<li class="card">
         <div class="card-main">
           <div class="card-title">${fmtDate(h.date)} · ${esc(ratioLabel)}</div>
@@ -6859,7 +6883,8 @@ async function renderVerkauf(){
     `, async(data,close)=>{
       if(data.total.trim() && isNaN(parseGeld(data.total))) return alert('Der Betrag ist keine gültige Zahl.');
       if(items.some(it=>!it.productId && !it.productName && it.unitPrice)) return alert('Bei einer Position fehlt das Produkt.');
-      let neueItems = items.filter(it=>it.productId||it.productName), notes = data.notes;
+      /* Menge 0: Die Position entfaellt */
+      let neueItems = items.filter(it=>(it.productId||it.productName) && it.qty), notes = data.notes;
       if(!data.total.trim() && neueItems.length) return alert('Bitte einen Betrag eingeben (0 für geschenkt).');
       const total = parseGeld(data.total)||0;
       /* Menge x Einzelpreis soll den bezahlten Betrag ergeben (sonst fehlt er in der Auswertung
@@ -7217,7 +7242,7 @@ async function renderArchive() {
   if(veraltet()) return;
   if(list.length===0){app.innerHTML=emptyState('Archiv ist leer','Archivierte Völker erscheinen hier.');return;}
   const groups={};
-  for(const c of list){const y=(c.archivedAt||'').slice(0,4)||'Ohne Jahr';(groups[y]=groups[y]||[]).push(c);}
+  for(const c of list){const y=String(new Date(c.archivedAt||NaN).getFullYear()||'Ohne Jahr');(groups[y]=groups[y]||[]).push(c);}
   const years=Object.keys(groups).sort((a,b)=>b.localeCompare(a));
   app.innerHTML='<p class="muted" style="font-size:.8rem; margin:0 0 .8rem">Archivierte Völker nach Jahr – hier'+
     ' wiederherstellen oder endgültig löschen.</p>'+years.map((y)=>`<h2 class="section-h">${esc(y)}</h2>
@@ -7736,6 +7761,16 @@ async function renderSettings() {
     document.querySelectorAll('.home-btn-color-inp').forEach(inp=>{ inp.dataset.custom='0'; });
     scheduleSettingsSave();
   });
+  /* Zahlenfeld: Wert nur, wenn er in den erlaubten Grenzen (min/max des Felds) liegt. Beim Tippen
+     bleibt der alte Stand, beim Verlassen rueckt zahlBegrenzen() den Wert zurecht. */
+  const zahlFeld=(el)=>el && el.value && zahlInGrenzen(el.value, el.min, el.max, el.step)===el.value ? el.value : '';
+  function zahlBegrenzen(el){
+    if(!el.value) return;
+    const gut=zahlInGrenzen(el.value, el.min, el.max, el.step);
+    if(gut===el.value) return;
+    el.value=gut;
+    showToast(`Erlaubt ist ${el.max?`${el.min} bis ${el.max}`:`ab ${el.min}`} – auf ${gut.replace('.',',')} gesetzt`, 4000);
+  }
   /* Alle Einstellungen aus dem Formular einsammeln (Passwortschutz nicht -
      der hat wegen der Rueckfrage einen eigenen Handler). */
   function collectSettingsPayload(){
@@ -7743,28 +7778,28 @@ async function renderSettings() {
     payload.betriebsname=(document.getElementById('apiary-name-input')?.value||'').trim();
     for(const [id,key] of BETRIEB_FELDER) payload[key]=(document.getElementById(id)?.value||'').trim();
     // Zucht-Einstellungen
-    const sd=document.getElementById('schlupf-days')?.value;
-    const ed=document.getElementById('eilage-days')?.value;
+    const sd=zahlFeld(document.getElementById('schlupf-days'));
+    const ed=zahlFeld(document.getElementById('eilage-days'));
     if(sd) payload.schlupfDays=sd;
     if(ed) payload.eilageDays=ed;
-    const zg=document.getElementById('ziel-gewicht')?.value;
+    const zg=zahlFeld(document.getElementById('ziel-gewicht'));
     if(zg) payload.zielGewicht=zg;
-    const grt=document.getElementById('gewicht-rundgang-tage')?.value;
+    const grt=zahlFeld(document.getElementById('gewicht-rundgang-tage'));
     if(grt) payload.gewichtRundgangTage=grt;
-    const obg=document.getElementById('oxal-block-gap-days')?.value;
+    const obg=zahlFeld(document.getElementById('oxal-block-gap-days'));
     if(obg) payload.oxalBlockGapDays=obg;
     const obsdEl=document.getElementById('oxal-block-show-days');
-    if(obsdEl?.value) payload.oxalBlockShowDays=obsdEl.value;
+    if(zahlFeld(obsdEl)) payload.oxalBlockShowDays=obsdEl.value;
     const bkPEl=document.getElementById('bk-prefix');
     if(bkPEl) payload.bkPrefix=bkPEl.value.trim();
     const vktprEl=document.getElementById('vk-tiles-per-row');
     if(vktprEl) payload.vkTilesPerRow=vktprEl.value;
     const lelEl=document.getElementById('last-entries-limit');
-    if(lelEl?.value) payload.lastEntriesLimit=lelEl.value;
+    if(zahlFeld(lelEl)) payload.lastEntriesLimit=lelEl.value;
     const dsdEl=document.getElementById('demaree-show-days');
-    if(dsdEl?.value) payload.demareeShowDays=dsdEl.value;
+    if(zahlFeld(dsdEl)) payload.demareeShowDays=dsdEl.value;
     const kfsdEl=document.getElementById('kaefigung-frei-show-days');
-    if(kfsdEl?.value) payload.kaefigungFreiShowDays=kfsdEl.value;
+    if(zahlFeld(kfsdEl)) payload.kaefigungFreiShowDays=kfsdEl.value;
     // Alle-Spalten
     document.querySelectorAll('.all-col-chk').forEach(chk=>{
       payload['allCol_'+chk.dataset.key]=chk.checked?'true':'false';
@@ -7781,7 +7816,7 @@ async function renderSettings() {
       payload['homeBtnSize_'+sel.dataset.key]=sel.value;
     });
     document.querySelectorAll('.home-btn-height-inp').forEach(inp=>{
-      if(inp.value) payload['homeBtnHeight_'+inp.dataset.key]=inp.value;
+      if(zahlFeld(inp)) payload['homeBtnHeight_'+inp.dataset.key]=inp.value;
     });
     document.querySelectorAll('.home-btn-text-chk').forEach(chk=>{
       payload['homeBtnShowText_'+chk.dataset.key]=chk.checked?'true':'false';
@@ -7858,7 +7893,11 @@ async function renderSettings() {
   const isAutoSaveField=(el)=>el.matches('input,select,textarea') && el.type!=='file'
     && el.id!=='home-btn-bulk-color' && !el.hasAttribute('data-own-save');
   const settingsRoot=document.querySelector('.settings');
-  settingsRoot.addEventListener('change', (e)=>{ if(isAutoSaveField(e.target)) scheduleSettingsSave(); });
+  settingsRoot.addEventListener('change', (e)=>{
+    if(!isAutoSaveField(e.target)) return;
+    if(e.target.type==='number') zahlBegrenzen(e.target);
+    scheduleSettingsSave();
+  });
   settingsRoot.addEventListener('input', (e)=>{
     const t=e.target;
     if(isAutoSaveField(t) && ['text','number','textarea'].includes(t.type)) scheduleSettingsSave(1200);
