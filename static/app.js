@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.85';
+const APP_VERSION = 'v2.9.86';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -2575,7 +2575,7 @@ function apiaryForm(existing,after) {
       close(); done();
     },
     existing?async(close)=>{
-      if(!confirm('Standort löschen? Aktive Völker/Einträge werden gelöscht.')) return;
+      if(!confirm('Standort löschen? Aktive Völker/Einträge werden gelöscht. Die gefütterten Mengen bleiben in der Jahresübersicht.')) return;
       await api('DELETE','./api/apiaries/'+existing.id);
       close(); go('apiaries');
     }:null);
@@ -2876,7 +2876,7 @@ async function colonyForm(apiaryId, existing) {
       close(); zurVoelkerliste();
     },
     existing?async(close)=>{
-      if(!confirm('Volk inkl. aller Einträge endgültig löschen?')) return;
+      if(!confirm('Volk inkl. aller Einträge endgültig löschen? Die gefütterten Mengen bleiben in der Jahresübersicht.')) return;
       await api('DELETE','./api/colonies/'+existing.id);
       close(); go('colonies',{apiaryId});
     }:null, true);
@@ -5065,6 +5065,35 @@ const SUGAR_PER_LITER = {
   'Sirup':                  1.05,
 };
 
+/* -> { jahr: { gesamt: {typ: liter}, voelker: { id: {name, apiaryName, archiviert, byType: {typ: liter}} }, geloescht: {typ: liter} } }
+   Archivierte Völker zählen mit, gelöschte über die vom Server aufgehobenen Mengen (futtermengen_merken in server.py). */
+function futterNachJahr(entries, aktiveIds, geloeschte) {
+  const jahre = {};
+  const plus = (ziel, typ, liter) => { ziel[typ] = (ziel[typ] || 0) + liter; };
+  const jahrVon = (y) => jahre[y] ||= { gesamt: {}, voelker: {}, geloescht: {} };
+  entries.forEach(e => {
+    const extra = requeueEntryExtra(e);
+    const y = /^\d{4}/.exec(e.date || '')?.[0];
+    if(!extra.fuetterType || !y) return;
+    const liter = parseFloat(extra.fuetterMenge) || 0;
+    const j = jahrVon(+y);
+    const archiviert = !aktiveIds.has(e.colonyId);
+    /* nach ID, nicht Name: gleichnamige Völker an verschiedenen Standorten getrennt */
+    const v = j.voelker[e.colonyId] ||= { archiviert, apiaryName: e.apiaryName || '', byType: {},
+      name: archiviert ? (e.colonyName || '').replace(/^Archiv-/, '') : (e.colonyName || '') };
+    plus(v.byType, extra.fuetterType, liter);
+    plus(j.gesamt, extra.fuetterType, liter);
+  });
+  geloeschte.forEach(g => {
+    const j = jahrVon(g.year);
+    plus(j.geloescht, g.fuetterType, g.liter);
+    plus(j.gesamt, g.fuetterType, g.liter);
+  });
+  return jahre;
+}
+
+let fuetterJahr = null; // gewähltes Jahr, null = laufendes
+
 async function renderFuetterung() {
   const veraltet = ansichtBeginnt();
   setHeader('Fütterung', true);
@@ -5072,40 +5101,16 @@ async function renderFuetterung() {
   const fmtKgZ = (n) => n.toFixed(2).replace('.',',');
   const fmtL = (n) => n.toFixed(1).replace('.',',');
 
-  // Struktur: byColony[colonyId] = { name, apiaryName, byType: { typ: {liter, zuckerKg} } }
-  // (nach ID, nicht Name: gleichnamige Voelker an verschiedenen Standorten getrennt)
-  const byColony = {};
-  const [voelker, entries] = await Promise.all([ladeAlleVoelker(), apiGet('./api/entries/all')]);
+  const [voelker, entries, geloeschte] = await Promise.all([
+    ladeAlleVoelker(), apiGet('./api/entries/all'), apiGet('./api/feeding_deleted')]);
   if(veraltet()) return;
-  const volkById = Object.fromEntries(voelker.map(c => [c.id, c]));
-  entries.forEach(e => {
-    const c = volkById[e.colonyId];
-    if(!c) return; // archiviertes Volk
-    const extra = requeueEntryExtra(e);
-    if(!extra.fuetterType) return;
-    const year = e.date ? parseInt(e.date.slice(0,4)) : 0;
-    if(year !== curYear) return;
-    if(!byColony[c.id]) byColony[c.id] = { name: c.name, apiaryName: c._apiaryName, byType: {} };
-    const t = extra.fuetterType;
-    const liter = parseFloat(extra.fuetterMenge) || 0;
-    const zuckerKg = liter * (SUGAR_PER_LITER[t] || 0);
-    if(!byColony[c.id].byType[t]) byColony[c.id].byType[t] = { liter: 0, zuckerKg: 0 };
-    byColony[c.id].byType[t].liter += liter;
-    byColony[c.id].byType[t].zuckerKg += zuckerKg;
-  });
-
-  const colonyNames = Object.keys(byColony).sort((x, y) =>
-    (byColony[x].name||'').localeCompare(byColony[y].name||'', 'de', {numeric:true}) ||
-    (byColony[x].apiaryName||'').localeCompare(byColony[y].apiaryName||'', 'de'));
-
-  const gesamtByType = {};
-  colonyNames.forEach(cn => {
-    Object.entries(byColony[cn].byType).forEach(([t, v]) => {
-      if(!gesamtByType[t]) gesamtByType[t] = { liter: 0, zuckerKg: 0 };
-      gesamtByType[t].liter += v.liter;
-      gesamtByType[t].zuckerKg += v.zuckerKg;
-    });
-  });
+  const proJahr = futterNachJahr(entries, new Set(voelker.map(c => c.id)), geloeschte);
+  const jahre = [...new Set([curYear, ...Object.keys(proJahr).map(Number)])].sort((x, y) => y - x);
+  const jahr = jahre.includes(fuetterJahr) ? fuetterJahr : curYear;
+  const daten = proJahr[jahr] || { gesamt: {}, voelker: {}, geloescht: {} };
+  const liste = Object.values(daten.voelker).sort((x, y) =>
+    x.archiviert - y.archiviert ||
+    x.name.localeCompare(y.name, 'de', {numeric:true}) || x.apiaryName.localeCompare(y.apiaryName, 'de'));
 
   const row = (label, liter, zucker, bold) => `
     <div style="display:grid;grid-template-columns:1fr 62px 78px;gap:.4rem;align-items:center;padding:.15rem 0${bold?';border-top:1px solid var(--line);margin-top:.2rem;padding-top:.35rem':''}">
@@ -5114,6 +5119,17 @@ async function renderFuetterung() {
       <strong style="text-align:right;font-variant-numeric:tabular-nums">${fmtKgZ(zucker)} kg</strong>
     </div>`;
 
+  const zucker = (t, liter) => liter * (SUGAR_PER_LITER[t] || 0);
+  const mengen = (byType) => {
+    const arten = Object.entries(byType);
+    return `<div class="card" style="margin-bottom:1rem">
+      <div class="card-main" style="width:100%">
+        ${arten.map(([t, l]) => row(esc(t), l, zucker(t, l))).join('')}
+        ${row('Gesamt', arten.reduce((s, [, l]) => s + l, 0), arten.reduce((s, [t, l]) => s + zucker(t, l), 0), true)}
+      </div>
+    </div>`;
+  };
+
   app.innerHTML = `
     <div class="toolbar">
       <button class="btn btn-ghost" id="open-gewicht">⚖️ Gewicht</button>
@@ -5121,26 +5137,18 @@ async function renderFuetterung() {
       <button class="btn btn-ghost" id="open-sirupcalc">🍬 Zuckersirup-Rechner</button>
     </div>
     <h2 class="section-h">Bereits gefütterte Mengen</h2>
-    <div class="card" style="margin-bottom:.75rem">
-      <div class="card-main" style="width:100%">
-        ${Object.entries(gesamtByType).map(([t, v]) => row(esc(t), v.liter, v.zuckerKg)).join('')}
-      </div>
-    </div>
-    ${colonyNames.length === 0
-      ? emptyState('Keine Fütterungen', 'Noch keine Fütterungen in ' + curYear + ' erfasst.')
-      : colonyNames.map(cn => {
-          const { name, apiaryName, byType } = byColony[cn];
-          const volksLiter = Object.values(byType).reduce((s,v) => s+v.liter, 0);
-          const volksZucker = Object.values(byType).reduce((s,v) => s+v.zuckerKg, 0);
-          return `
-            <h2 class="section-h">${esc(name)} <span class="muted" style="font-weight:normal;font-size:.85em">${esc(apiaryName)}</span></h2>
-            <div class="card" style="margin-bottom:1rem">
-              <div class="card-main" style="width:100%">
-                ${Object.entries(byType).map(([t, v]) => row(esc(t), v.liter, v.zuckerKg)).join('')}
-                ${row('Gesamt', volksLiter, volksZucker, true)}
-              </div>
-            </div>`;
-        }).join('')}`;
+    <label class="lbl" for="fuetter-jahr">Jahr</label>
+    <select class="inp" id="fuetter-jahr" style="margin-bottom:.75rem">
+      ${jahre.map(y => `<option value="${y}" ${y===jahr?'selected':''}>${y}</option>`).join('')}
+    </select>
+    ${Object.keys(daten.gesamt).length === 0
+      ? emptyState('Keine Fütterungen', 'Keine Fütterungen in ' + jahr + ' erfasst.')
+      : mengen(daten.gesamt)
+        + liste.map(v => `
+            <h2 class="section-h">${esc(v.name)} <span class="muted" style="font-weight:normal;font-size:.85em">${esc([v.apiaryName, v.archiviert ? 'archiviert' : ''].filter(Boolean).join(' · '))}</span></h2>
+            ${mengen(v.byType)}`).join('')
+        + (Object.keys(daten.geloescht).length ? `<h2 class="section-h">Gelöschte Völker</h2>${mengen(daten.geloescht)}` : '')}`;
+  $('#fuetter-jahr').onchange = (e) => { fuetterJahr = +e.target.value; renderFuetterung(); };
   $('#open-gewicht').onclick = () => go('gewicht', {from:'fuetterung', fromParams:{restoreScrollY: window.scrollY}});
   $('#open-fuetterungsvorschlag').onclick = () => go('fuetterungsvorschlag', {from:'fuetterung', fromParams:{restoreScrollY: window.scrollY}});
   $('#open-sirupcalc').onclick = () => go('sirupcalc', {from:'fuetterung', fromParams:{restoreScrollY: window.scrollY}});
@@ -7302,7 +7310,7 @@ async function renderArchive() {
   app.querySelectorAll('[data-delete]').forEach((b)=>b.onclick=async(e)=>{
     e.stopPropagation();
     const c=list.find((x)=>x.id===b.dataset.delete);
-    if(!confirm(`„${c?.name||'Dieses Volk'}" endgültig aus dem Archiv löschen? Alle Einträge und Fotos werden unwiderruflich mitgelöscht.`)) return;
+    if(!confirm(`„${c?.name||'Dieses Volk'}" endgültig aus dem Archiv löschen? Alle Einträge und Fotos werden unwiderruflich mitgelöscht. Die gefütterten Mengen bleiben in der Jahresübersicht.`)) return;
     await api('DELETE','./api/colonies/'+b.dataset.delete);
     if(nav.view==='archive') renderArchive();
   });
@@ -7699,7 +7707,7 @@ async function renderSettings() {
   });
 
   document.getElementById('btn-clear-fuetterung')?.addEventListener('click', async () => {
-    if(!confirm('Wirklich ALLE Fütterungen unwiderruflich entfernen? Einträge, in denen noch mehr steht (Notizen, Fotos, Beobachtungen ...), bleiben erhalten und verlieren nur die Fütterung.')) return;
+    if(!confirm('Wirklich ALLE Fütterungen unwiderruflich entfernen? Einträge, in denen noch mehr steht (Notizen, Fotos, Beobachtungen ...), bleiben erhalten und verlieren nur die Fütterung. Auch die Mengen gelöschter Völker werden entfernt.')) return;
     try {
       const r = await api('POST','./api/entries/clear-fuetterung',{});
       alert(`${r.deleted||0} reine Fütterungs-Einträge entfernt.`+(r.geleert?`\nAus ${r.geleert} weiteren Einträgen nur die Fütterung entfernt.`:''));

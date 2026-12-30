@@ -578,7 +578,11 @@ SCHEMA = {
         Sp("id"), Sp("lot"), Sp("honeyType"), Sp("date"), _int("nr"), _int("targetG"), _int("weightG"),
         Sp("glass"), _int("durationS"), Sp("notes"), Sp("createdAt"),
     ],
+    # Futtermengen geloeschter Voelker je Jahr und Futterart, damit die Jahresmenge stimmt (seit v2.9.86)
+    "feeding_deleted": [Sp("id"), _int("year"), Sp("fuetterType"), Sp("liter", "REAL", "0", "float", 0), Sp("createdAt")],
 }
+# Schreibt nur der Server selbst, kein POST/PUT von aussen
+NUR_SERVER = {"feeding_deleted"}
 
 # Spalten, die PUT nie anfasst (zusaetzlich zu id und Altspalten)
 PUT_OHNE = {
@@ -1019,8 +1023,28 @@ def block_erinnerungen_bereinigen(con, cid):
             con.execute("DELETE FROM reminders WHERE id=?",(r["id"],))
 
 
+def futtermengen_merken(con, cid):
+    """Vor dem Loeschen eines Volks: gefuetterte Liter je Jahr und Futterart aufheben.
+    Liest Jahr und Menge wie futterNachJahr() in app.js."""
+    summen={}
+    for r in con.execute("SELECT date,obs_extra FROM entries WHERE colonyId=?",(cid,)).fetchall():
+        try: extra=json.loads(r["obs_extra"] or "{}")
+        except ValueError: continue
+        if not isinstance(extra,dict) or not extra.get("fuetterType"): continue
+        jahr=re.match(r"[0-9]{4}",r["date"] or "")
+        menge=re.match(r"\s*([+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+))",str(extra.get("fuetterMenge") or ""))
+        if not jahr or not menge: continue
+        schluessel=(int(jahr.group()),str(extra["fuetterType"]))
+        summen[schluessel]=summen.get(schluessel,0)+float(menge.group(1))
+    for (jahr,typ),liter in summen.items():
+        if liter:
+            zeile_einfuegen(con,"feeding_deleted",{"id":new_id(),"year":jahr,"fuetterType":typ,
+                                                   "liter":round(liter,3),"createdAt":now_iso()})
+
+
 def delete_colony_cascade(con, cid):
     block_erinnerungen_bereinigen(con, cid)
+    futtermengen_merken(con, cid)
     ids=[]
     for e in con.execute("SELECT photos,photoIds FROM entries WHERE colonyId=?",(cid,)).fetchall():
         ids+=photo_ids(entry_photos(e))
@@ -1525,6 +1549,8 @@ class Handler(BaseHTTPRequestHandler):
                     LIMIT ?
                 """,(limit,)).fetchall()
                 return self._json([parse_entry(r) for r in rs])
+            if path=="/api/feeding_deleted":
+                return self._json(rows(con,"SELECT year,fuetterType,SUM(liter) AS liter FROM feeding_deleted GROUP BY year,fuetterType"))
             if path=="/api/scales":
                 return self._json(rows(con,"SELECT * FROM scales ORDER BY name"))
             if path=="/api/trachten":
@@ -1627,7 +1653,7 @@ class Handler(BaseHTTPRequestHandler):
             ip=eigene_adresse() or "IP-DES-SERVERS"
             return self._json({"adresse":f"http://{ip}:{PORT}/api/abfueller#{schluessel}"})
         m=re.match(r"^/api/([a-z_]+)$",path)
-        if m and m.group(1) in SCHEMA:
+        if m and m.group(1) in SCHEMA and m.group(1) not in NUR_SERVER:
             return self._post_zeile(m.group(1), self._rjson())
         if path=="/api/logo":
             if self._upload_zu_gross(UPLOAD_MAX_BYTES): return
@@ -1714,6 +1740,7 @@ class Handler(BaseHTTPRequestHandler):
                         con.execute("DELETE FROM entries WHERE id=?",(e["id"],)); deleted+=1
                     else:
                         con.execute("UPDATE entries SET obs_extra=? WHERE id=?",(json.dumps(extra),e["id"])); geleert+=1
+                con.execute("DELETE FROM feeding_deleted")
                 con.commit()
                 return self._json({"ok":True,"deleted":deleted,"geleert":geleert})
 
@@ -1816,7 +1843,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body=self._rjson()
             m=re.match(r"^/api/([a-z_]+)/([^/]+)$",path.split("?",1)[0])  # "?teil=1": siehe putEintrag in app.js
-            if not m or m.group(1) not in SCHEMA or m.group(1) in PUT_GESPERRT:
+            if not m or m.group(1) not in SCHEMA or m.group(1) in PUT_GESPERRT|NUR_SERVER:
                 return self._err(404,"Not found")
             tabelle,rid=m.group(1),m.group(2)
             if not ID_RE.match(rid): return self._err(400,"Bad id")
@@ -2041,6 +2068,7 @@ class Handler(BaseHTTPRequestHandler):
              "honey_costs":rows(con,"SELECT * FROM honey_costs"),
              "honey_lots":rows(con,"SELECT * FROM honey_lots"),
              "honey_fillings":rows(con,"SELECT * FROM honey_fillings"),
+             "feeding_deleted":rows(con,"SELECT * FROM feeding_deleted"),
              "settings":rows(con,"SELECT * FROM settings")}
 
     def api_restore(self, con, body, fotos_defekt=0):
