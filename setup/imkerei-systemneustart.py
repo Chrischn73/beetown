@@ -138,7 +138,10 @@ def portal_vorgang_laeuft():
 
 
 def beschaeftigt():
-    if subprocess.run(["systemctl", "is-active", "--quiet", "imkerei-backup.service"]).returncode == 0:
+    # Ein laufender oneshot-Dienst ist "activating" - "is-active" meldet dafuer "nicht aktiv"
+    zustand = subprocess.run(["systemctl", "show", "-p", "ActiveState", "--value", "imkerei-backup.service"],
+                             capture_output=True, text=True).stdout.strip()
+    if zustand in ("active", "activating", "deactivating"):
         return "Backup läuft gerade"
     if portal_vorgang_laeuft():
         return "App-Update im Setup-Portal läuft gerade"

@@ -60,16 +60,21 @@ def backups_to_delete(directory, keep_total):
     remaining -= yearly_budget
     monthly_budget = remaining  # Rest - waechst mit einem groesseren Gesamtbudget
 
-    # Stufe 1: taeglich - jedes Archiv der letzten 14 Tage einzeln behalten.
+    # Stufe 1: taeglich - je Tag der letzten 14 Tage das neueste. Mehrere an
+    # einem Tag (von Hand, vor Updates) duerfen die Tagesstaende davor nicht verdraengen.
+    seen_days = set()
     for dt, name in entries:
-        if dt >= daily_cutoff and daily_budget > 0:
+        if dt >= daily_cutoff and daily_budget > 0 and dt.date() not in seen_days:
+            seen_days.add(dt.date())
             keep.add(name)
             daily_budget -= 1
 
-    # Stufe 2: woechentlich - je Kalenderwoche das neueste (aeltere als 7 Tage).
+    # Stufe 2: woechentlich - je Kalenderwoche das neueste, das nicht zu einem
+    # schon behaltenen Tag gehoert. Bewusst ohne feste Altersgrenze: sonst wird bei
+    # vollem Tageskontingent geloescht, was erst morgen Wochenstand waere.
     seen_weeks = set()
     for dt, name in entries:
-        if name in keep or dt >= daily_cutoff:
+        if name in keep or dt.date() in seen_days:
             continue
         wk = dt.isocalendar()[:2]
         if wk not in seen_weeks and weekly_budget > 0:
@@ -99,6 +104,12 @@ def backups_to_delete(directory, keep_total):
             seen_months.add(ym)
             keep.add(name)
             monthly_budget -= 1
+
+    # Noch Platz? Dann die neuesten uebrigen (weitere Archive desselben Tages).
+    for dt, name in entries:
+        if len(keep) >= keep_total:
+            break
+        keep.add(name)
 
     return [name for dt, name in entries if name not in keep]
 

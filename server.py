@@ -349,6 +349,7 @@ SYSTEMUPDATE_STATUS_PATH = os.path.join(DATA_DIR, ".systemupdate-status.json")
 # laufen. Wird hier nur mitgelesen, um "gibt es ein aktuelles Backup?" auch
 # fuer die naechtlichen Pi-Backups zu erkennen (nicht nur JSON-Exports).
 BACKUP_DIR = "/opt/backup"
+BACKUP_GEPRUEFT = ".imkerei-geprueft"   # schreibt setup/imkerei-backup.sh
 BACKUP_NAME_RE = re.compile(r"^imkerei-backup-[0-9-]+\.tar\.gz$")
 BACKUP_GRACE_DAYS = 3
 USB_MOUNT = "/mnt/backup-usb"
@@ -432,10 +433,19 @@ def last_backup_at(con):
         except Exception: pass
     return latest
 
+def backup_geprueft_at():
+    """Letzter Nachtlauf, der das Backup uebersprungen hat, weil sich nichts geaendert
+    hatte: Das neueste Archiv ist dann so gut wie ein Backup von diesem Zeitpunkt."""
+    try:
+        if not any(BACKUP_NAME_RE.match(n) for n in os.listdir(BACKUP_DIR)): return None
+        return datetime.fromtimestamp(os.path.getmtime(os.path.join(BACKUP_DIR,BACKUP_GEPRUEFT)),tz=timezone.utc)
+    except OSError: return None
+
 def has_recent_backup(con):
     dt=last_backup_at(con)
     if dt is None: return False
     if dt.tzinfo is None: dt=dt.replace(tzinfo=timezone.utc)
+    dt=max(dt, backup_geprueft_at() or dt)
     return (datetime.now(timezone.utc)-dt)<=timedelta(days=BACKUP_GRACE_DAYS)
 class _Verbindung(sqlite3.Connection):
     """Datenbankverbindung, die zu loeschende Foto-Dateien erst NACH einem
@@ -821,6 +831,13 @@ def init_db():
 def rows(con, sql, args=()):
     return [dict(r) for r in con.execute(sql, args).fetchall()]
 
+def eintrag_hat_inhalt(e):
+    """Steht im Eintrag (aus parse_entry) mehr als Datum und Art? 0, leer und '---' zaehlen nicht."""
+    werte=[e.get(f) for f in ("photos","obs","temper","strength","food","demareeAction",
+                              "entryHrNr","oxalBlockAction","varroaAnts")]
+    werte+=[str(e.get("notes") or "").strip(), *e["obs_extra"].values()]
+    return e.get("varroaCount") not in (None,"") or any(w and w not in ("0","---") for w in werte)
+
 def parse_entry(r):
     photos = entry_photos(r); d = dict(r)
     try: d["obs"] = json.loads(d.get("obs") or "[]")
@@ -896,25 +913,51 @@ def delete_photos(con, ids):
 
 FOTO_AUFRAEUMEN_ALTER_S = 24 * 3600     # juengere Dateien nie anfassen
 FOTO_AUFRAEUMEN_INTERVALL_S = 24 * 3600
+FOTO_VERWAIST_DIR = os.path.join(DATA_DIR, "photos-verwaist")
+FOTO_VERWAIST_BEHALTEN_S = 30 * 24 * 3600
 FOTO_DATEI_RE = re.compile(r"^([A-Za-z0-9_-]{1,40})\.jpg(\.restore-tmp)?$")
 
 
+def verwaiste_fotos_zurueckholen(refs):
+    """Holt Fotos aus photos-verwaist/ zurueck, auf die (wieder) ein Eintrag zeigt -
+    z. B. nach dem Einspielen einer JSON-Sicherung in eine leere Datenbank."""
+    zurueck = 0
+    for pid in refs:
+        alt = os.path.join(FOTO_VERWAIST_DIR, f"{pid}.jpg"); neu = os.path.join(PHOTO_DIR, f"{pid}.jpg")
+        if ID_RE.match(str(pid)) and os.path.isfile(alt) and not os.path.exists(neu):
+            try: os.replace(alt, neu); zurueck += 1
+            except OSError: traceback.print_exc(file=sys.stderr)
+    return zurueck
+
+
 def fotos_aufraeumen(min_alter_s=FOTO_AUFRAEUMEN_ALTER_S):
-    """Loescht verwaiste Fotodateien (seit v2.9.61). Ein Foto wird schon beim
+    """Raeumt verwaiste Fotodateien weg (seit v2.9.61). Sie kommen erst nach
+    photos-verwaist/ und werden dort nach 30 Tagen geloescht: Bei leerer oder zu
+    alter Datenbank (kaputt, falsche Sicherung eingespielt) sind sonst alle Fotos
+    "verwaist" und sofort weg. Ein Foto wird schon beim
     Aufnehmen hochgeladen - bricht man das Formular ab oder stirbt der Tab,
     zeigt kein Eintrag darauf. Geloescht wird nur, was laenger als
     `min_alter_s` unberuehrt ist: ein gerade offenes Formular (Foto hochgeladen,
     Eintrag noch nicht gespeichert) bleibt so sicher erhalten. Dazu Reste
     eines abgebrochenen ZIP-Restores (*.jpg.restore-tmp).
-    Liefert {"geloescht", "bytes", "fehlend"} - "fehlend" = Fotos, auf die
+    Liefert {"geloescht", "bytes", "fehlend"} - "geloescht" = weggeraeumt, "fehlend" = Fotos, auf die
     ein Eintrag zeigt, deren Datei es aber nicht gibt (nur gemeldet)."""
     con = db()
     try:
         refs = referenced_photo_ids(con)
     finally:
         con.close()
+    verwaiste_fotos_zurueckholen(refs)
     grenze = time.time() - min_alter_s
     geloescht = groesse = 0
+    os.makedirs(FOTO_VERWAIST_DIR, exist_ok=True)
+    for name in os.listdir(FOTO_VERWAIST_DIR):
+        pfad = os.path.join(FOTO_VERWAIST_DIR, name)
+        try:
+            if FOTO_DATEI_RE.match(name) and os.path.getmtime(pfad) < time.time() - FOTO_VERWAIST_BEHALTEN_S:
+                os.remove(pfad)
+        except OSError:
+            continue
     vorhanden = set()
     try:
         namen = os.listdir(PHOTO_DIR)
@@ -930,7 +973,10 @@ def fotos_aufraeumen(min_alter_s=FOTO_AUFRAEUMEN_ALTER_S):
         try:
             st = os.stat(pfad)
             if st.st_mtime > grenze: continue
-            os.remove(pfad)
+            if m.group(2): os.remove(pfad)
+            else:
+                ziel = os.path.join(FOTO_VERWAIST_DIR, name)
+                os.replace(pfad, ziel); os.utime(ziel)  # die 30 Tage zaehlen ab jetzt
         except OSError:
             continue
         geloescht += 1; groesse += st.st_size
@@ -942,7 +988,7 @@ def _fotos_aufraeumen_schleife():
         try:
             erg = fotos_aufraeumen()
             if erg["geloescht"] or erg["fehlend"]:
-                print(f"Foto-Aufraeumen: {erg['geloescht']} verwaiste Datei(en) geloescht "
+                print(f"Foto-Aufraeumen: {erg['geloescht']} verwaiste Datei(en) weggeraeumt "
                       f"({erg['bytes'] // 1024} KB), {len(erg['fehlend'])} Foto(s) fehlen"
                       + (f": {', '.join(erg['fehlend'][:10])}" if erg["fehlend"] else ""),
                       file=sys.stderr, flush=True)
@@ -961,10 +1007,13 @@ def block_erinnerungen_bereinigen(con, cid):
         zeilen=(r["text"] or "").split("\n"); bleiben=[]
         for ref in refs:
             if not isinstance(ref,dict) or ref.get("colonyId")!=cid: bleiben.append(ref); continue
+            # auch mit von Hand ergaenztem Text dahinter ("... (erst abends)"), siehe blockZeilenNr() in app.js
             zeile=f"• {ref.get('name')}: Stufe {ref.get('stage')}"
-            if zeile in zeilen: zeilen.remove(zeile)
+            treffer=[z for z in zeilen if z.strip()==zeile] or \
+                    [z for z in zeilen if re.match(re.escape(zeile)+r"(?!\d)",z.strip())]
+            if treffer: zeilen.remove(treffer[0])
         if len(bleiben)==len(refs): continue
-        if any(z.startswith("•") for z in zeilen):
+        if any(z.strip().startswith("•") for z in zeilen):
             con.execute("UPDATE reminders SET text=?,autoRefs=? WHERE id=?",("\n".join(zeilen),json.dumps(bleiben),r["id"]))
         else:
             con.execute("DELETE FROM reminders WHERE id=?",(r["id"],))
@@ -1076,6 +1125,11 @@ class Handler(BaseHTTPRequestHandler):
     def _rraw(self):
         n=int(self.headers.get("Content-Length",0))
         return self.rfile.read(n) if n>0 else b""
+
+    def _abgebrochen(self, data):
+        """Verbindung mitten im Upload getrennt? Dann ablehnen statt eine halbe Datei zu speichern."""
+        if len(data)==int(self.headers.get("Content-Length",0)): return False
+        self._err(400,"Upload abgebrochen"); return True
 
     def _rform(self):
         """Wie _rjson(), aber fuer normale HTML-<form>-POSTs (Login/
@@ -1423,16 +1477,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json([parse_entry(r) for r in
                     con.execute("SELECT * FROM entries WHERE colonyId=? ORDER BY date DESC, createdAt DESC",(cid,)).fetchall()])
             if path=="/api/entries/uebersicht":
-                # je Volk: Anzahl Eintraege, Datum und Beobachtungen des neuesten
+                # je Volk: Anzahl Eintraege, Datum, Beobachtungen und Schwarmstimmung des neuesten
                 erg={}
                 for e in con.execute("""
-                        SELECT colonyId,date,obs,anzahl FROM (
-                          SELECT colonyId,date,obs,COUNT(*) OVER (PARTITION BY colonyId) AS anzahl,
+                        SELECT colonyId,date,obs,obs_extra,anzahl FROM (
+                          SELECT colonyId,date,obs,obs_extra,COUNT(*) OVER (PARTITION BY colonyId) AS anzahl,
                                  ROW_NUMBER() OVER (PARTITION BY colonyId ORDER BY date DESC,createdAt DESC) AS nr
                           FROM entries) WHERE nr=1"""):
                     try: obs=json.loads(e["obs"] or "[]")
                     except ValueError: obs=[]
-                    erg[e["colonyId"] or ""]={"anzahl":e["anzahl"],"datum":e["date"],"obs":obs}
+                    try: stimmung=json.loads(e["obs_extra"] or "{}").get("swarmMood") or ""
+                    except (ValueError,AttributeError): stimmung=""
+                    erg[e["colonyId"] or ""]={"anzahl":e["anzahl"],"datum":e["date"],"obs":obs,"swarmMood":stimmung}
                 return self._json(erg)
             if path=="/api/entries/varroa":
                 rs=con.execute("""
@@ -1575,12 +1631,16 @@ class Handler(BaseHTTPRequestHandler):
             if self._upload_zu_gross(UPLOAD_MAX_BYTES): return
             data=self._rraw()
             if not data: return self._err(400,"Leerer Upload")
-            with open(LOGO_PATH,"wb") as f: f.write(data)
+            if self._abgebrochen(data): return
+            # erst daneben schreiben: das alte Logo bleibt, bis das neue vollstaendig da ist
+            with open(LOGO_PATH+".tmp","wb") as f: f.write(data)
+            os.replace(LOGO_PATH+".tmp",LOGO_PATH)
             return self._json({"ok":True})
         if path=="/api/photos":
             if self._upload_zu_gross(UPLOAD_MAX_BYTES): return
             data=self._rraw()
             if not data: return self._err(400,"Leerer Upload")
+            if self._abgebrochen(data): return
             pid=new_id()
             with open(os.path.join(PHOTO_DIR,pid+".jpg"),"wb") as f: f.write(data)
             return self._json({"id":pid})
@@ -1642,18 +1702,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(403,f"Diese Aktion benötigt ein Backup, das höchstens {BACKUP_GRACE_DAYS} Tage alt ist. Bitte zuerst ein Backup erstellen.")
 
             if path=="/api/entries/clear-fuetterung":
-                rows_=con.execute("SELECT id,obs_extra,photos,photoIds FROM entries").fetchall()
-                deleted=0; ids=[]
-                for r in rows_:
-                    try: extra=json.loads(r["obs_extra"] or "{}")
-                    except: extra={}
-                    if extra.get("fuetterType"):
-                        ids+=photo_ids(entry_photos(r))
-                        con.execute("DELETE FROM entries WHERE id=?",(r["id"],))
-                        deleted+=1
-                delete_photos(con, ids)
+                # Eine Fuetterung kann in jedem Eintrag stehen: geloescht wird nur, wo sonst nichts steht
+                deleted=geleert=0
+                for r in con.execute("SELECT * FROM entries").fetchall():
+                    e=parse_entry(r); extra=e["obs_extra"]
+                    if not isinstance(extra,dict) or not extra.get("fuetterType"): continue
+                    for feld in ("fuetterType","fuetterMenge"): extra.pop(feld,None)
+                    if e["type"] in ("","Fütterung") and not eintrag_hat_inhalt(e):
+                        con.execute("DELETE FROM entries WHERE id=?",(e["id"],)); deleted+=1
+                    else:
+                        con.execute("UPDATE entries SET obs_extra=? WHERE id=?",(json.dumps(extra),e["id"])); geleert+=1
                 con.commit()
-                return self._json({"ok":True,"deleted":deleted})
+                return self._json({"ok":True,"deleted":deleted,"geleert":geleert})
 
             if path=="/api/colonies/clear-honigraeume":
                 con.execute("UPDATE colonies SET honigRaeume='[]'")
@@ -1667,6 +1727,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if path=="/api/colonies/clear-oxalblock":
                 con.execute("UPDATE colonies SET oxalBlockStage='',oxalBlockStartAt='',oxalBlockLastAt=''")
+                for c in con.execute("SELECT id FROM colonies").fetchall(): block_erinnerungen_bereinigen(con,c["id"])
                 con.commit()
                 return self._json({"ok":True})
 
@@ -1945,14 +2006,20 @@ class Handler(BaseHTTPRequestHandler):
                 # Fotos zuerst: zusaetzliche Dateien schaden nicht, falls danach
                 # der Datenbank-Teil scheitert (der wird dann komplett zurueckgerollt).
                 os.makedirs(PHOTO_DIR,exist_ok=True)
+                defekt=0
                 for info in zf.infolist():
                     if info.is_dir() or not BACKUP_FOTO_RE.match(info.filename): continue
                     ziel=os.path.join(PHOTO_DIR,info.filename.split("/",1)[1])
-                    with zf.open(info) as src, open(ziel+".restore-tmp","wb") as dst:
-                        shutil.copyfileobj(src,dst,1<<20)
+                    try:
+                        with zf.open(info) as src, open(ziel+".restore-tmp","wb") as dst:
+                            shutil.copyfileobj(src,dst,1<<20)
+                    except (zipfile.BadZipFile, zlib.error, EOFError):
+                        # ein kaputtes Foto darf die Stockkarten nicht mit aufhalten
+                        if os.path.exists(ziel+".restore-tmp"): os.remove(ziel+".restore-tmp")
+                        defekt+=1; continue
                     os.replace(ziel+".restore-tmp",ziel)
         con=db()
-        try: return self.api_restore(con,data)
+        try: return self.api_restore(con,data,defekt)
         finally: con.close()
 
     def _backup_daten(self, con):
@@ -1974,7 +2041,7 @@ class Handler(BaseHTTPRequestHandler):
              "honey_fillings":rows(con,"SELECT * FROM honey_fillings"),
              "settings":rows(con,"SELECT * FROM settings")}
 
-    def api_restore(self, con, body):
+    def api_restore(self, con, body, fotos_defekt=0):
         if body.get("app")!="imkerei": return self._err(400,"Keine gültige Backup-Datei")
         # Der Schalter fuer den Passwortschutz gehoert zu DIESER Installation,
         # nicht zu den Daten: ein Backup, in dem er aus war, darf den Schutz
@@ -2005,7 +2072,9 @@ class Handler(BaseHTTPRequestHandler):
                 (s.get("key",""),s.get("value","")))
         if abfueller:
             con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('abfuellerKey',?)",(abfueller["value"],))
-        con.commit(); self._json({"ok":True})
+        con.commit()
+        verwaiste_fotos_zurueckholen(referenced_photo_ids(con))
+        self._json({"ok":True,"fotosDefekt":fotos_defekt})
 
     def log_message(self, fmt, *args): pass
 

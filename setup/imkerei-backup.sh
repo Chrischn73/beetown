@@ -24,6 +24,7 @@ SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 ROTATE_SCRIPT="$SCRIPT_DIR/imkerei-backup-rotate.py"
 FINGERPRINT_SCRIPT="$SCRIPT_DIR/imkerei-backup-fingerprint.py"
 FINGERPRINT_FILE="$DEST_DIR/.imkerei-fingerprint"
+GEPRUEFT_FILE="$DEST_DIR/.imkerei-geprueft"
 
 NUR_BEI_AENDERUNG=0
 [ "${1:-}" = "--nur-bei-aenderung" ] && NUR_BEI_AENDERUNG=1
@@ -73,6 +74,8 @@ if [ "$NUR_BEI_AENDERUNG" = 1 ] && [ -n "$fingerprint" ] && [ -f "$FINGERPRINT_F
         && [ "$(cat "$FINGERPRINT_FILE")" = "$fingerprint" ]; then
     newest="$(ls -1 "$DEST_DIR"/imkerei-backup-*.tar.gz 2>/dev/null | sort | tail -n 1 || true)"
     if [ -n "$newest" ]; then
+        # Fuer "Daten bereinigen" in der App: das neueste Archiv ist noch aktuell
+        touch "$GEPRUEFT_FILE" || true
         echo "Keine Aenderung seit dem letzten Backup ($(basename "$newest")) - uebersprungen."
         # Neu eingerichteter/angesteckter Stick bekommt trotzdem den letzten Stand.
         copy_to_usb "$newest"
@@ -90,7 +93,38 @@ archive="$DEST_DIR/$archive_name"
 rm -f "$DEST_DIR"/.imkerei-backup-*.teil
 teil="$DEST_DIR/.$archive_name.teil"
 tar_rc=0
-tar czf "$teil" -C "$(dirname "$SRC_DIR")" "$(basename "$SRC_DIR")" || tar_rc=$?
+app_name="$(basename "$SRC_DIR")"
+tar_args=(-C "$(dirname "$SRC_DIR")" "$app_name")
+
+# Die Datenbank nicht direkt einpacken: Speichert gerade jemand, kann die Kopie
+# in sich unstimmig sein. Stattdessen ein Schnappschuss ueber SQLite selbst, der
+# im Archiv an derselben Stelle liegt. Klappt er nicht, wie frueher direkt.
+rm -rf "$DEST_DIR"/.imkerei-schnappschuss.*
+schnappschuss=""
+if [ -f "$SRC_DIR/data/app.db" ]; then
+    schnappschuss="$(mktemp -d "$DEST_DIR/.imkerei-schnappschuss.XXXXXX")"
+    trap 'rm -rf "$schnappschuss"' EXIT
+    if python3 - "$SRC_DIR/data/app.db" "$schnappschuss/app.db" <<'PY'
+import sqlite3, sys
+quelle = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=30)
+ziel = sqlite3.connect(sys.argv[2])
+quelle.backup(ziel)
+ziel.close(); quelle.close()
+PY
+    then
+        chown --reference="$SRC_DIR/data/app.db" "$schnappschuss/app.db" 2>/dev/null || true
+        chmod --reference="$SRC_DIR/data/app.db" "$schnappschuss/app.db"
+        tar_args=(--exclude="$app_name/data/app.db" --exclude="$app_name/data/app.db-*"
+                  --transform="s,^schnappschuss-db/,$app_name/data/,"
+                  "${tar_args[@]}" -C "$schnappschuss" schnappschuss-db/app.db)
+        mkdir "$schnappschuss/schnappschuss-db"
+        mv "$schnappschuss/app.db" "$schnappschuss/schnappschuss-db/app.db"
+    else
+        echo "WARNUNG: Datenbank-Schnappschuss fehlgeschlagen - Datenbank wird direkt eingepackt." >&2
+    fi
+fi
+
+tar czf "$teil" "${tar_args[@]}" || tar_rc=$?
 if [ "$tar_rc" -gt 1 ]; then
     rm -f "$teil"
     echo "FEHLER: Backup fehlgeschlagen (tar-Fehler $tar_rc, Speicher voll?) - kein neues Archiv angelegt." >&2

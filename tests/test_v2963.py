@@ -129,7 +129,7 @@ def test_eintrags_uebersicht_entspricht_einzelabruf(app):
         app.post("/api/entries", {"colonyId": c1, "date": f"2026-12-{tag}", "obs": obs})
     erg = app.get("/api/entries/uebersicht")
     einzeln = app.get(f"/api/entries?colonyId={c1}")
-    assert erg[c1] == {"anzahl": 3, "datum": einzeln[0]["date"], "obs": einzeln[0]["obs"]} and c2 not in erg
+    assert erg[c1] == {"anzahl": 3, "datum": einzeln[0]["date"], "obs": einzeln[0]["obs"], "swarmMood": ""} and c2 not in erg
     assert erg[c1]["obs"] == ["swarm_open"]
 
 

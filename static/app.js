@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.82';
+const APP_VERSION = 'v2.9.83';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -174,8 +174,10 @@ function homeBtnSizeVars(key) {
   const labelRem = Math.min(1.1, Math.max(0.55, 0.8 * scale)).toFixed(2);
   return `--home-btn-h:${h}px;--home-btn-icon:${iconRem}rem;--home-btn-label:${labelRem}rem;grid-column:span ${span};`;
 }
+/* Nur #rrggbb - der Wert landet in einem style-Attribut (Backup-Dateien koennen beliebigen Text enthalten) */
+const nurFarbe = (c) => /^#[0-9a-f]{6}$/i.test(c||'') ? c : '';
 function homeBtnColorStyle(key) {
-  const c = window._homeBtnColor && window._homeBtnColor[key];
+  const c = nurFarbe(window._homeBtnColor && window._homeBtnColor[key]);
   return c ? `background:${c};color:${readableTextColor(c)};border-color:${c};` : '';
 }
 /* Globale Farbe fuer alle .btn-primary/.btn-ghost ausserhalb der Startseite (dort gilt
@@ -481,13 +483,17 @@ function stopFvCooldownTimer() {
   if (_fvCooldownTimer) { clearInterval(_fvCooldownTimer); _fvCooldownTimer = null; }
 }
 
+/* Volle Kalendertage seit einem Datum (JJJJ-MM-TT). Beide Seiten als Ortsdatum: new Date('JJJJ-MM-TT')
+   ist Mitternacht UTC, kurz nach Mitternacht kam deshalb "-1 Tage" heraus. */
+const tageSeit = (datum) => Math.round((Date.parse(todayInput()) - Date.parse(String(datum).slice(0,10))) / 86400000);
+
 /* ---------- Demaree ---------- */
 function demareeLabel(c) {
   const stufe = c.demareeStage ? ` Stufe ${esc(c.demareeStage)}` : '';
   let label = c.demareeEndedAt ? `Demaree${stufe} beendet` : `Demaree${stufe}`;
   const refDate = c.demareeEndedAt || c.demareedAt;
   if (refDate) {
-    const days = Math.floor((Date.now() - new Date(refDate)) / 86400000);
+    const days = tageSeit(refDate);
     label += c.demareeEndedAt ? ` · vor ${days} Tagen` : ` · seit ${days} Tagen`;
   }
   return label;
@@ -497,15 +503,22 @@ function demareeLabel(c) {
 function demareeVisible(c) {
   const refDate = c.demareeEndedAt || c.demareedAt;
   if (!refDate) return true;
-  const days = Math.floor((Date.now() - new Date(refDate)) / 86400000);
+  const days = tageSeit(refDate);
   return days <= (window._demareeShowDays || 40);
+}
+
+/* Laeuft das Verfahren noch? Ein nie als beendet markiertes vom Vorjahr zaehlt nicht mehr. Unabhaengig
+   von einer kurz eingestellten Anzeigedauer mindestens 60 Tage. */
+function demareeLaeuftNoch(c) {
+  if (!c?.demareeStage || c.demareeEndedAt) return false;
+  return !c.demareedAt || tageSeit(c.demareedAt) <= Math.max(60, window._demareeShowDays || 40);
 }
 
 /* Blendet den "freigelassen"-Hinweis nach konfigurierbarer Anzahl Tage seit der
    Freilassung aus (Käfigung-Hinweis selbst hat kein Zeitlimit, solange nicht freigelassen). */
 function kaefigungFreiVisible(c) {
   if (!c.koeniginFreiDate) return false;
-  const days = Math.floor((Date.now() - new Date(c.koeniginFreiDate)) / 86400000);
+  const days = tageSeit(c.koeniginFreiDate);
   return days <= (window._kaefigungFreiShowDays || 60);
 }
 
@@ -517,8 +530,8 @@ function oxalBlockInfo(c) {
   const startAt = c.oxalBlockStartAt || '';
   if (!stage || !startAt) return null;
   const lastAt = c.oxalBlockLastAt || startAt;
-  const daysSinceStart = Math.floor((Date.now() - new Date(startAt)) / 86400000);
-  const daysSinceLast  = Math.floor((Date.now() - new Date(lastAt)) / 86400000);
+  const daysSinceStart = tageSeit(startAt);
+  const daysSinceLast  = tageSeit(lastAt);
   const done = daysSinceStart >= OXAL_BLOCK_DAYS;
   return { stage, startAt, lastAt, daysSinceStart, daysSinceLast, done };
 }
@@ -544,48 +557,49 @@ function oxalBlockLabel(c) {
    Völker desselben Standorts mit demselben Fälligkeitsdatum landen dabei in
    EINER gemeinsamen Erinnerung (je Volk eine Zeile) statt in Dubletten. */
 const OXAL_BLOCK_REMINDER_MARKER = '🧪 Blockbehandlung fällig';
-function parseOxalBlockReminderLines(text) {
-  if(!text || !text.startsWith(OXAL_BLOCK_REMINDER_MARKER)) return null;
-  return text.slice(OXAL_BLOCK_REMINDER_MARKER.length).split('\n').map((s)=>s.trim()).filter(Boolean)
-    .map((line)=>{ const m=line.match(/^•\s*(.+?):\s*Stufe\s*(\d+)$/); return m?{name:m[1],stage:parseInt(m[2],10)}:null; })
-    .filter(Boolean);
+const istBlockErinnerung = (r) => !!r.text && r.text.startsWith(OXAL_BLOCK_REMINDER_MARKER);
+const blockZeile = (name, stage) => `• ${name}: Stufe ${stage}`;
+/* Nummer der Zeile eines Volks. Von Hand Ergaenztes dahinter ("... (erst abends)") stoert nicht. */
+function blockZeilenNr(zeilen, name, stage) {
+  const anfang = blockZeile(name, stage);
+  const passt = (z) => z.trim().startsWith(anfang) && !/^\d/.test(z.trim().slice(anfang.length));
+  const genau = zeilen.findIndex((z)=>z.trim()===anfang);
+  return genau>=0 ? genau : zeilen.findIndex(passt);
 }
-function buildOxalBlockReminderText(lines) {
-  return OXAL_BLOCK_REMINDER_MARKER+'\n'+lines.map((l)=>`• ${l.name}: Stufe ${l.stage}`).join('\n');
+/* Nimmt ein Volk aus einer Sammel-Erinnerung (je Volk eine Zeile, Zuordnung ueber autoRefs seit
+   v2.9.58, davor ueber Name und Standort). Alle anderen Zeilen bleiben, wie sie sind.
+   Liefert null, wenn das Volk nicht vorkommt; leer = kein Volk mehr uebrig. */
+function blockErinnerungOhne(r, colony) {
+  const zeilen = r.text.split('\n');
+  const refs = Array.isArray(r.autoRefs) ? r.autoRefs.filter(Boolean) : [];
+  const eigene = refs.filter((x)=>x.colonyId===colony.id), bleiben = refs.filter((x)=>x.colonyId!==colony.id);
+  let weg = eigene.length>0;
+  eigene.forEach((x)=>{ const i=blockZeilenNr(zeilen, x.name, x.stage); if(i>0) zeilen.splice(i,1); });
+  if(!weg && (r.apiaryId||'')===(colony.apiaryId||'')){
+    const vergeben = new Set(bleiben.map((x)=>blockZeilenNr(zeilen, x.name, x.stage)));
+    const i = zeilen.findIndex((z,nr)=>z.trim().startsWith(`• ${colony.name}: Stufe `) && !vergeben.has(nr));
+    if(i>0){ zeilen.splice(i,1); weg = true; }
+  }
+  if(!weg) return null;
+  return {...r, text:zeilen.join('\n'), autoRefs:bleiben, leer:!zeilen.some((z)=>z.trim().startsWith('•'))};
 }
-/* Zeilen einer Sammel-Erinnerung inkl. Volk-ID. Der Text bleibt maßgeblich (was
-   dort steht, ist noch offen); die ID kommt aus r.autoRefs (seit v2.9.58). Ältere
-   Erinnerungen ohne autoRefs haben Zeilen ohne colonyId. */
-function oxalBlockReminderLines(r) {
-  const lines = parseOxalBlockReminderLines(r.text);
-  if(!lines) return null;
-  const refs = Array.isArray(r.autoRefs) ? [...r.autoRefs] : [];
-  return lines.map((l)=>{
-    const i = refs.findIndex((x)=>x && x.name===l.name && x.stage===l.stage);
-    const colonyId = i>=0 ? refs.splice(i,1)[0].colonyId : undefined;
-    return {...l, colonyId};
-  });
-}
-function oxalBlockLineIsColony(line, r, colony) {
-  if(line.colonyId) return line.colonyId===colony.id;
-  /* Alt-Zeile ohne ID: nur über den Namen UND denselben Standort zuordnen */
-  return line.name===colony.name && (r.apiaryId||'')===(colony.apiaryId||'');
-}
-function oxalBlockReminderPayload(r, lines) {
-  return {...r, text:buildOxalBlockReminderText(lines),
-    autoRefs: lines.filter((l)=>l.colonyId).map((l)=>({colonyId:l.colonyId, name:l.name, stage:l.stage}))};
+function blockErinnerungMit(r, colony, stage) {
+  const zeilen = r.text.split('\n');
+  const letzte = zeilen.reduce((nr,z,i)=>z.trim().startsWith('•')?i:nr, 0);
+  zeilen.splice(letzte+1, 0, blockZeile(colony.name, stage));
+  return {...r, text:zeilen.join('\n'),
+    autoRefs:[...(Array.isArray(r.autoRefs)?r.autoRefs:[]), {colonyId:colony.id, name:colony.name, stage}]};
 }
 async function scheduleOxalBlockReminder(colony, fromDate, stage) {
   try {
     const reminders = await apiGet('./api/reminders');
     /* Volk aus allen bestehenden Auto-Erinnerungen entfernen (alter Stand) */
     for(const r of reminders){
-      const lines = oxalBlockReminderLines(r);
-      if(!lines) continue;
-      const remaining = lines.filter((l)=>!oxalBlockLineIsColony(l, r, colony));
-      if(remaining.length===lines.length) continue;
-      if(remaining.length===0) await api('DELETE','./api/reminders/'+r.id);
-      else await api('PUT','./api/reminders/'+r.id,oxalBlockReminderPayload(r, remaining));
+      const ohne = istBlockErinnerung(r) && blockErinnerungOhne(r, colony);
+      if(!ohne) continue;
+      const {leer, ...neu} = ohne;
+      if(leer) await api('DELETE','./api/reminders/'+r.id);
+      else await api('PUT','./api/reminders/'+r.id,neu);
     }
     if(!stage || stage >= OXAL_BLOCK_MAX_STAGE) return; // 0 = Block zurueckgenommen, nur aufraeumen
 
@@ -596,16 +610,14 @@ async function scheduleOxalBlockReminder(colony, fromDate, stage) {
     /* Nach dem Aufräumen erneut laden: passende Sammel-Erinnerung (selber Standort,
        selbes Datum) suchen und das Volk dort ergänzen, statt eine neue anzulegen */
     const fresh = await apiGet('./api/reminders');
-    const target = fresh.find((r)=>r.apiaryId===(colony.apiaryId||'') && r.dueDate===dueDate && parseOxalBlockReminderLines(r.text));
+    const target = fresh.find((r)=>r.apiaryId===(colony.apiaryId||'') && r.dueDate===dueDate && istBlockErinnerung(r));
     if(target){
-      const lines = oxalBlockReminderLines(target);
-      lines.push({name:colony.name, stage:stage+1, colonyId:colony.id});
-      await api('PUT','./api/reminders/'+target.id,oxalBlockReminderPayload(target, lines));
+      await api('PUT','./api/reminders/'+target.id,blockErinnerungMit(target, colony, stage+1));
     } else {
       const apiaries = await apiGet('./api/apiaries').catch(()=>[]);
       const apiary = apiaries.find((a)=>a.id===colony.apiaryId);
       await api('POST','./api/reminders',{
-        text: buildOxalBlockReminderText([{name:colony.name, stage:stage+1}]),
+        text: OXAL_BLOCK_REMINDER_MARKER+'\n'+blockZeile(colony.name, stage+1),
         autoRefs: [{colonyId:colony.id, name:colony.name, stage:stage+1}],
         apiaryId: colony.apiaryId||'',
         apiaryName: apiary?apiary.name:'',
@@ -845,7 +857,7 @@ const ALL_COLS = [
   {key:'showQueenNr',  label:'Königin Nummer',              def:true},
   {key:'showQueenGen', label:'Königin Generation',          def:true},
   {key:'showSource',   label:'Herkunft',                   def:false},
-  {key:'showHr',       label:'Honigraume (Anzahl)',         def:true},
+  {key:'showHr',       label:'Honigräume',         def:true},
   {key:'showDemaree',  label:'Demaree-Status',              def:true},
   {key:'showOxalBlock',label:'Oxalsäure-Blockbehandlung',   def:true},
   {key:'showUmlarv',   label:'Königinnenzucht (Schlupf/Eilage)', def:true},
@@ -865,17 +877,35 @@ function getAllCols(settings) {
   return cfg;
 }
 
-/* ---------- Honigraume ---------- */
+/* ---------- Honigräume ---------- */
 function parseHR(colony) {
   try { return JSON.parse(colony.honigRaeume || '[]'); } catch(_) { return []; }
 }
-function hrCountBadge(colony) {
+/* Honigraeume am Volk nach dem Speichern/Loeschen eines Eintrags. alt: was der Eintrag bisher
+   angelegt hatte, neu: was er jetzt angibt. Neue kommen nach oben (Listenanfang). */
+function hrNachEintrag(hrs, alt, neu) {
+  const gleich = !!alt && !!neu && alt.nr===neu.nr;
+  if(gleich && alt.date===neu.date) return {hrs, geaendert:false};
+  const i = alt ? hrs.findIndex(h=>h.nr===alt.nr && h.date===alt.date) : -1;
+  const liste = hrs.slice();
+  if(gleich){ if(i>=0) liste[i] = {...liste[i], date:neu.date}; return {hrs:liste, geaendert:i>=0}; }
+  const schonDa = !!neu && hrs.some(h=>h.nr===neu.nr);
+  if(i>=0) liste.splice(i, 1, ...(neu && !schonDa ? [neu] : []));
+  else if(neu && !schonDa){
+    if(liste.length>=5) return {hrs, geaendert:false, voll:true};
+    liste.unshift(neu);
+  } else return {hrs, geaendert:false};
+  return {hrs:liste, geaendert:true};
+}
+const hrNummern = (hrs) => hrs.slice().reverse().map(h => h.nr || '--').join(', ');
+/* " (03, 07)" - leer, wenn die Nummern in den Einstellungen abgeschaltet sind */
+const hrNummernText = (hrs) => hrs.length && window._showHrNrs !== false ? ` (${hrNummern(hrs)})` : '';
+/* klasse: 'hr-badge' in der Voelkerliste, 'all-badge all-hr' in "Alle Voelker" */
+function hrCountBadge(colony, klasse='hr-badge') {
   const hrs = parseHR(colony);
   if (!hrs.length) return '';
-  const nrs = hrs.slice().reverse().map(h => h.nr || '--').join(', ');
-  const showNrs = window._showHrNrs !== false;
-  const nrSpan = showNrs ? ` <span class="hr-nrs">(${esc(nrs)})</span>` : '';
-  return `<span class="hr-badge" title="Honigraume: ${esc(nrs)}">🍯 ${hrs.length}${nrSpan}</span>`;
+  const nrs = hrNummernText(hrs);
+  return `<span class="${klasse}" title="Honigräume: ${esc(hrNummern(hrs))}">🍯 ${hrs.length}${nrs?`<span class="hr-nrs">${esc(nrs)}</span>`:''}</span>`;
 }
 
 /* ---------- Königin-Farben ---------- */
@@ -1259,11 +1289,15 @@ async function uploadPhoto(file, highRes=false) {
    Bild vorgewaehlt, wenn die Einstellung varroaFotoSpeichern an ist (saveFotos).
    "Zaehlung verwerfen" stellt das Zahlfeld wieder her und ruft onDiscard.
    fromSaved: Foto haengt schon am Eintrag (nachtraeglich zaehlen) - dann kein
-   Haken "Original speichern". */
+   Haken "Original speichern".
+   Liefert undefined, wenn inzwischen ein neueres Foto gezaehlt wird (Ergebnis nicht uebernehmen). */
 function varroaAutoCount(file, autoEl, ...rest) {
   return fotoArbeit(autoEl, () => varroaAutoCountLauf(file, autoEl, ...rest), true);
 }
 async function varroaAutoCountLauf(file, autoEl, countInp, saveFotos, prev, onDiscard, fromSaved) {
+  /* Neueres Foto waehrend der Zaehlung gewaehlt: Das Ergebnis dieses Laufs verfaellt */
+  const lauf = autoEl._zaehlLauf = (autoEl._zaehlLauf||0)+1;
+  const ueberholt = () => autoEl._zaehlLauf !== lauf;
   if(prev?.markUrl) URL.revokeObjectURL(prev.markUrl);
   if(countInp && countInp.dataset.vorZaehlung === undefined) countInp.dataset.vorZaehlung = countInp.value;
   /* Steht noch die Zahl der vorigen Zaehlung im Feld, gehoert sie nicht zu diesem Foto */
@@ -1275,6 +1309,7 @@ async function varroaAutoCountLauf(file, autoEl, countInp, saveFotos, prev, onDi
     const blob = await resizeImage(file, 3000, 0.92);
     await new Promise(r => setTimeout(r, 30)); // Hinweis erst anzeigen, Zaehlen blockiert kurz
     const {result, canvas} = await Varroa.analyze(blob);
+    if(ueberholt()) return undefined;
     if(result.noBoard){
       // Kein Varroa-Schieber im Bild (Tisch, Prospekt, Wabe ...) - keine Zahl vorschlagen,
       // das Foto laesst sich aber weiter (ohne Zaehlung) speichern
@@ -1293,6 +1328,7 @@ async function varroaAutoCountLauf(file, autoEl, countInp, saveFotos, prev, onDi
       return auto;
     }
     const marked = await Varroa.markedBlob(canvas, result);
+    if(ueberholt()) return undefined;
     const markUrl = URL.createObjectURL(marked);
     if(countInp) countInp.value = result.total;
     autoEl.innerHTML = `
@@ -1316,20 +1352,22 @@ async function varroaAutoCountLauf(file, autoEl, countInp, saveFotos, prev, onDi
     };
     return auto;
   } catch(err) {
+    if(ueberholt()) return undefined;
     autoEl.innerHTML = `<p class="varroa-auto-warn">Automatische Zählung nicht möglich: ${esc(err.message)}</p>`;
     return null;
   }
 }
+/* Merkt sich je Bild die Foto-ID: Nach einem Fehler beim Speichern wird nichts doppelt hochgeladen,
+   ein erst danach gesetzter Haken aber noch beruecksichtigt. */
 async function varroaAutoUpload(auto) {
-  const fotos = [];
-  if(auto.el.querySelector('.va-save-orig')?.checked){
-    const {id} = await api('POST','./api/photos',auto.blob,true);
-    fotos.push({id, caption: auto.total === null ? 'Foto (HD)' : `Windelfoto – automatisch gezählt: ${auto.total}`});
-  }
-  if(auto.el.querySelector('.va-save-mark')?.checked){
-    const {id} = await api('POST','./api/photos',auto.marked,true);
-    fotos.push({id, caption: `Windelfoto markiert – ${auto.total} Milben`});
-  }
+  const fotos = [], ids = auto.ids ||= {};
+  const dazu = async(art, blob, caption) => {
+    if(!auto.el.querySelector(`.va-save-${art}`)?.checked) return;
+    ids[art] ||= (await api('POST','./api/photos',blob,true)).id;
+    fotos.push({id:ids[art], caption});
+  };
+  await dazu('orig', auto.blob, auto.total === null ? 'Foto (HD)' : `Windelfoto – automatisch gezählt: ${auto.total}`);
+  await dazu('mark', auto.marked, `Windelfoto markiert – ${auto.total} Milben`);
   return fotos;
 }
 function photoButtonsHTML(thumbsId='form-thumbs', allEntries, colonyId) {
@@ -2115,6 +2153,22 @@ function ladeSuchDaten() {
     apiGet('./api/reminders'),
   ]);
 }
+/* Passt der Suchtext? "Futter: Mittel" sucht den Wert nur im Abschnitt "Futter: ..." (die Abschnitte
+   trennt " · "), alles vor dem Feldnamen wie bisher irgendwo. */
+function sucheTrifft(blob, query) {
+  const text = blob.toLowerCase(), q = query.trim().toLowerCase();
+  const felder = [...q.matchAll(/(^|\s)([a-zäöüß][a-zäöüß-]*:)/g)];
+  const woerter = (t)=>t.split(/\s+/).filter(Boolean);
+  const frei = felder.length ? q.slice(0, felder[0].index) : q;
+  if(!woerter(frei).every((t)=>text.includes(t))) return false;
+  return felder.every((f,i)=>{
+    const wert = woerter(q.slice(f.index+f[0].length, felder[i+1]?.index));
+    return text.split(' · ').some((teil)=>{
+      const pos = teil.indexOf(f[2]);
+      return pos>=0 && wert.every((t)=>teil.slice(pos+f[2].length).includes(t));
+    });
+  });
+}
 function performSearch(query, daten) {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if(!terms.length) return [];
@@ -2126,8 +2180,7 @@ function performSearch(query, daten) {
   const allColonies = activeColonies.concat(archivedColonies);
 
   const addIfMatch = (blob, entry) => {
-    const lower = blob.toLowerCase();
-    if(terms.every((t)=>lower.includes(t))){
+    if(sucheTrifft(blob, query)){
       entry.snippet = makeSnippet(blob, terms[0]);
       results.push(entry);
     }
@@ -2507,7 +2560,7 @@ async function renderColonies() {
   colonies.forEach(c=>{
     const u=uebersicht[c.id];
     entryCounts[c.id]=u?.anzahl||0;
-    swarmFlags[c.id]=!!u && (u.obs||[]).some(o=>o==='swarm_open'||o==='swarm_capped');
+    swarmFlags[c.id]=!!u && ((u.obs||[]).some(o=>['swarm_open','swarm_capped','ss_stark'].includes(o)) || u.swarmMood==='stark');
   });
   app.innerHTML=`
     <div class="toolbar">
@@ -2529,11 +2582,11 @@ ${c.requeueFlag?(()=>{const _r=requeueParseReasons(c);const _cls=_r.includes('Sa
           </div>
           <div class="card-main">
             <div class="card-title">${esc(c.name)} <span class="entry-count-badge">(${entryCounts[c.id]||0})</span>${swarmFlags[c.id]?'<span title="Schwarmstimmung" style="margin-left:.3rem;font-size:1rem">🪽</span>':''}</div>
-            <div class="card-sub">${queenInfoLine(c)} ${hrCountBadge(c)}</div>
+            <div class="card-sub card-sub-wrap">${queenInfoLine(c)} ${hrCountBadge(c)}</div>
             ${c.source?`<div class="card-source">${esc(c.source)}</div>`:''}
             ${c.weiselprobeDate ? `<div class="demaree-badge">🐝 Weiselprobe: ${fmtDate(c.weiselprobeDate)}</div>` : ''}
             ${c.kaefigungDate && (!c.koeniginFreiDate || c.koeniginFreiDate < c.kaefigungDate) ? (() => {
-              const days = Math.floor((Date.now()-new Date(c.kaefigungDate))/86400000);
+              const days = tageSeit(c.kaefigungDate);
               return `<div class="kaef-badge-active">${KAEFIG_SVG} Käfigung: ${days} Tage</div>`;
             })() : ''}
             ${c.koeniginFreiDate && (!c.kaefigungDate || c.koeniginFreiDate >= c.kaefigungDate) && kaefigungFreiVisible(c) ? `<div class="kaef-badge">👑 freigelassen: ${fmtDate(c.koeniginFreiDate)}</div>` : ''}
@@ -2608,7 +2661,7 @@ function enableSortMode() {
         items.sort((a,b)=>{
           const ta=(a.querySelector('.card-title')?.childNodes[0]?.nodeValue||'').trim().toLowerCase();
           const tb=(b.querySelector('.card-title')?.childNodes[0]?.nodeValue||'').trim().toLowerCase();
-          return ta.localeCompare(tb,'de');
+          return ta.localeCompare(tb,'de',{numeric:true});
         });
         items.forEach((item)=>list.appendChild(item));
         redraw();
@@ -2711,32 +2764,45 @@ async function colonyForm(apiaryId, existing) {
     ${selectField('Waage','scaleId',scaleVal,scaleOpts)}
     ${textareaField('Notizen','notes',existing?.notes)}
     <hr class="form-divider">
-    <label class="lbl form-section-label">Gewicht</label>
+    <div class="form-block">
+    <div class="form-section-label">Gewicht</div>
     ${field('Aktuelles Gewicht (kg)','currentWeight',existing?.currentWeight||'','','number')}
     ${existing?.currentWeightDate ? `<p class="muted" style="margin:.1rem 0 .5rem">Stand: ${fmtDate(existing.currentWeightDate)}</p>` : ''}
     ${field('Ziel-Gewicht (kg)','zielGewicht',defaultZiel,'','number')}
+    </div>
     <hr class="form-divider">
-    <label class="lbl form-section-label">Honigraume</label>
+    <div class="form-block">
+    <div class="form-section-label">Honigräume</div>
     <div id="hr-list"></div>
     <button type="button" class="btn btn-ghost" id="btn-add-hr" style="${parseHR(existing||{}).length>=5?'display:none':''}">+ Honigraum hinzufügen</button>
+    </div>
     <hr class="form-divider">
-    <label class="lbl form-section-label">Demaree-Verfahren</label>
+    <div class="form-block">
+    <div class="form-section-label">Demaree-Verfahren</div>
     ${selectField('Stufe','demareeStage',existing?.demareeStage||'',[['','—'],['1','Stufe 1'],['2','Stufe 2'],['3','Stufe 3'],['4','Stufe 4'],['5','Stufe 5']])}
     ${field('Gesetzt am','demareedAt',existing?.demareedAt||'','','date')}
     ${field('Abgeschlossen am','demareeEndedAt',existing?.demareeEndedAt||'','','date')}
+    </div>
     <hr class="form-divider">
-    ${field('Käfigung','kaefigungDate',existing?.kaefigungDate||'','','date')}
-    ${field('👑 Königin freigelassen','koeniginFreiDate',existing?.koeniginFreiDate||'','','date')}
+    <div class="form-block">
+    <div class="form-section-label">Käfigung</div>
+    ${field('Gekäfigt am','kaefigungDate',existing?.kaefigungDate||'','','date')}
+    ${field('👑 Königin freigelassen am','koeniginFreiDate',existing?.koeniginFreiDate||'','','date')}
+    </div>
     <hr class="form-divider">
-    <label class="lbl form-section-label">${OXAL_BLOCK_ICON} Oxalsäure-Blockbehandlung</label>
+    <div class="form-block">
+    <div class="form-section-label">${OXAL_BLOCK_ICON} Oxalsäure-Blockbehandlung</div>
     ${selectField('Stufe','oxalBlockStage',existing?.oxalBlockStage||'',[['','—'],['1','Stufe 1'],['2','Stufe 2'],['3','Stufe 3'],['4','Stufe 4'],['5','Stufe 5'],['6','Stufe 6']])}
     ${field('Erste Stufe (Bedampfung) am','oxalBlockStartAt',existing?.oxalBlockStartAt||'','','date')}
     ${field('Letzte Stufe am','oxalBlockLastAt',existing?.oxalBlockLastAt||'','','date')}
     <p class="muted" style="margin:.1rem 0 .5rem">Gilt nach 22 Tagen ab der ersten Stufe automatisch als abgeschlossen.</p>
+    </div>
     <hr class="form-divider">
-    <label class="lbl form-section-label">Begattungskasten / Königinnenzucht</label>
+    <div class="form-block">
+    <div class="form-section-label">Begattungskasten / Königinnenzucht</div>
     ${field('Umlarvdatum','umlarvDate',existing?.umlarvDate||'','','date')}
     ${field('Weiselprobe eingehängt','weiselprobeDate',existing?.weiselprobeDate||'','','date')}
+    </div>
     <hr class="form-divider">
     ${existing?`
     <button type="button" class="btn btn-ghost block" id="m-requeue">⚠ Umweiselung markieren</button>
@@ -2747,6 +2813,12 @@ async function colonyForm(apiaryId, existing) {
       // honigRaeume aus hidden input holen (liegt außerhalb der form)
       const hrInp = document.getElementById('hr-data-input');
       if(hrInp) data.honigRaeume = hrInp.value;
+      /* Ohne Startdatum waere der Block unsichtbar und liefe nie ab */
+      if(data.oxalBlockStage && !data.oxalBlockStartAt){
+        data.oxalBlockStartAt = data.oxalBlockLastAt || todayInput();
+        showToast('Oxalsäure-Block: Startdatum fehlte, '+fmtDate(data.oxalBlockStartAt)+' eingetragen', 5000);
+      }
+      if(data.oxalBlockStage && !data.oxalBlockLastAt) data.oxalBlockLastAt = data.oxalBlockStartAt;
       if(existing){
         // existing als Basis – verhindert dass Felder wie requeueFlag etc. verloren gehen
         const payload = {...existing, ...data};
@@ -2870,7 +2942,7 @@ async function renderColony() {
             <span class="umlarv-date">${fmtDate(colony.weiselprobeDate)}</span>
           </div>` : ''}
           ${colony.kaefigungDate && (!colony.koeniginFreiDate || colony.koeniginFreiDate < colony.kaefigungDate) ? (() => {
-            const days = Math.floor((Date.now()-new Date(colony.kaefigungDate))/86400000);
+            const days = tageSeit(colony.kaefigungDate);
             return `<div class="umlarv-row">
               <span class="umlarv-label">${KAEFIG_SVG} Käfigung:</span>
               <span class="umlarv-date umlarv-warn">${fmtDate(colony.kaefigungDate)} (${days} Tage)</span>
@@ -2935,6 +3007,21 @@ async function renderColony() {
 }
 
 /* ---------- Eintrag ---------- */
+/* Neue Stufe aus einem Eintrag -> Felder am Volk. Ein nachgetragener aelterer Eintrag darf kein
+   neueres Datum ueberschreiben; gehoert er zu einem frueheren Verfahren, bleibt das Volk, wie es ist. */
+function demareeNeueStufe(c, laeuft, stufe, datum) {
+  const stand = c.demareeStage ? (c.demareeEndedAt || c.demareedAt || '') : '';
+  if(stand > datum && (!laeuft || datum < addDays(stand,-60))) return {};
+  return {demareeStage:String(stufe), demareedAt: laeuft && stand > datum ? stand : datum, demareeEndedAt:''};
+}
+function blockNeueStufe(c, stufe, datum) {
+  const start = c.oxalBlockStage ? (c.oxalBlockStartAt || c.oxalBlockLastAt || '') : '';
+  const letzte = c.oxalBlockStage ? (c.oxalBlockLastAt || start) : '';
+  if(stufe===1) return letzte > datum ? {} : {oxalBlockStage:'1', oxalBlockStartAt:datum, oxalBlockLastAt:datum};
+  if(start && datum <= addDays(start,-OXAL_BLOCK_DAYS)) return {};
+  return {oxalBlockStage:String(stufe), oxalBlockStartAt: start && start < datum ? start : datum,
+    oxalBlockLastAt: letzte > datum ? letzte : datum};
+}
 function entryForm(colonyId, existing, colony, allEntries) {
   const photos=existing?(existing.photos||[]).map((p)=>({...p})):[];
   const settingsP=apiGet('./api/settings').catch(()=>({}));
@@ -2954,7 +3041,7 @@ function entryForm(colonyId, existing, colony, allEntries) {
   const FUETTER_TYPES    = ['Zuckerwasser (1 : 1,2)','Zuckerwasser (1 : 1)','Zuckerwasser (3 : 2)','Sirup'];
 
   /* abgeschlossenes Verfahren (z. B. Vorjahr) -> wieder bei Stufe 1 anfangen */
-  const demareeLaeuft = !!colony?.demareeStage && !colony.demareeEndedAt;
+  const demareeLaeuft = demareeLaeuftNoch(colony);
   const curStage = demareeLaeuft ? (parseInt(colony.demareeStage)||0) : 0;
   const nextStage = Math.min(curStage+1, 5);
   const demareeButtonLabel = existing?.demareeAction ? `🔄 Demaree Stufe ${esc(existing.demareeAction)}` : demareeLaeuft ? `🔄 Demaree → Stufe ${nextStage}` : `🔄 Demaree starten (Stufe 1)`;
@@ -2974,10 +3061,16 @@ function entryForm(colonyId, existing, colony, allEntries) {
   let entryWabenPositions = (existingExtra.wabenPositions||[]).slice();
   /* neuester ANDERER Eintrag des Volks, auf den die Pruefung zutrifft */
   const neuesterMit = (pruef)=>(allEntries||[]).filter(e=>e.id!==existing?.id && e.date && pruef(e))
-    .sort((a,b)=>b.date.localeCompare(a.date))[0];
+    .sort((a,b)=>b.date.localeCompare(a.date) || (b.createdAt||'').localeCompare(a.createdAt||''))[0];
+  /* Am selben Tag gilt der spaeter angelegte Eintrag; ein neuer ist immer der spaetere */
+  const spaeterAls = (anderer, datum)=>!!anderer && (anderer.date>datum
+    || (anderer.date===datum && !!existing && (anderer.createdAt||'')>(existing.createdAt||'')));
   /* Stammt das am Volk stehende Gewicht von diesem Eintrag? */
   const gewichtVonHier = !!existing && !!colony && !!existingExtra.gewicht && colony.currentWeightDate===existing.date
     && parseFloat(colony.currentWeight)===parseFloat(existingExtra.gewicht);
+  /* Honigraum, den dieser Eintrag am Volk angelegt hat (nicht, wenn ihn ein zweiter ebenso nennt) */
+  const hrAlt = existing?.entryHrNr && !(allEntries||[]).some(e=>e.id!==existing.id && e.entryHrNr===existing.entryHrNr && e.date===existing.date)
+    ? {nr:existing.entryHrNr, date:existing.date} : null;
   /* Ebenso Demaree- und Block-Stufe. Wird die Aktion entfernt, gilt wieder die Stufe davor
      (bei Stufe 1: kein Verfahren). Ein beendetes Demaree bleibt, wie es ist. */
   const demareeVonHier = !!existing?.demareeAction && demareeLaeuft
@@ -3059,10 +3152,11 @@ function entryForm(colonyId, existing, colony, allEntries) {
       const koeniginAbgedruecktBtn=document.getElementById('btn-koenigin-abgedrueckt');
       if(koeniginAbgedruecktBtn?.classList.contains('on')) obs.add('koeniginabgedrueckt');
       else obs.delete('koeniginabgedrueckt');
-      // .uploaded: bei einem Fehler danach und erneutem Speichern nicht doppelt hochladen
-      if(varroaAuto && !varroaAuto.uploaded){
-        varroaAuto.uploaded = await varroaAutoUpload(varroaAuto);
-        photos.push(...varroaAuto.uploaded);
+      if(varroaAuto){
+        /* erneuter Versuch nach einem Fehler: die Auswahl von eben ersetzen */
+        const vorige = new Set(Object.values(varroaAuto.ids||{}));
+        for(let i=photos.length-1;i>=0;i--) if(vorige.has(photos[i].id)) photos.splice(i,1);
+        photos.push(...await varroaAutoUpload(varroaAuto));
       }
       /* varroaCount kommt aus dem Formularfeld; varroaAnts mitschicken, sonst
          setzt der Server beides beim Bearbeiten einer Zaehlung auf leer. */
@@ -3081,17 +3175,13 @@ function entryForm(colonyId, existing, colony, allEntries) {
            die Demaree-Stufe erneut erhoehen oder ein altes Gewicht zurueckschreiben. */
         const dateChanged = !!existing && (existing.date||'') !== entryDate;
         if(demareeActionVal && !existing?.demareeAction){
-          colonyUpdate.demareeStage = String(nextStage);
-          colonyUpdate.demareedAt   = entryDate;
-          colonyUpdate.demareeEndedAt = '';
+          Object.assign(colonyUpdate, demareeNeueStufe(colony, demareeLaeuft, nextStage, entryDate));
           needsUpdate = true;
         }
         if(oxalBlockActionVal && !existing?.oxalBlockAction){
-          colonyUpdate.oxalBlockStage = String(oxNextStage);
-          colonyUpdate.oxalBlockLastAt = entryDate;
-          if(oxNextStage === 1){ colonyUpdate.oxalBlockStartAt = entryDate; }
-          needsUpdate = true;
-          await scheduleOxalBlockReminder(colony, entryDate, oxNextStage);
+          const neu = blockNeueStufe(colony, oxNextStage, entryDate);
+          Object.assign(colonyUpdate, neu);
+          if(neu.oxalBlockStage){ needsUpdate = true; await blockErinnerung(colonyUpdate); }
         }
         /* Aktion abgewaehlt oder Datum des Eintrags korrigiert: am Volk nachziehen, wenn die
            Stufe dort von DIESEM Eintrag stammt. */
@@ -3125,26 +3215,24 @@ function entryForm(colonyId, existing, colony, allEntries) {
              geleert -> neuesten Stand neu bestimmen, sonst sperrt z. B. ein vertipptes
              Zukunftsdatum alle spaeteren Wiegungen. */
           const anderer = neuesterMit(e=>requeueEntryExtra(e).gewicht);
-          const dieserGilt = data.gewicht && (!anderer || entryDate >= anderer.date);
+          const dieserGilt = data.gewicht && !spaeterAls(anderer, entryDate);
           colonyUpdate.currentWeight = dieserGilt ? data.gewicht : (anderer ? String(requeueEntryExtra(anderer).gewicht) : '');
           colonyUpdate.currentWeightDate = dieserGilt ? entryDate : (anderer ? anderer.date : '');
           needsUpdate = true;
         } else if(data.gewicht){
-          const nichtAelter = !colony.currentWeightDate || entryDate >= colony.currentWeightDate;
+          const nichtAelter = (!colony.currentWeightDate || entryDate >= colony.currentWeightDate)
+            && !spaeterAls(neuesterMit(e=>requeueEntryExtra(e).gewicht), entryDate);
           if(!gewichtUnveraendert && nichtAelter){
             colonyUpdate.currentWeight = data.gewicht;
             colonyUpdate.currentWeightDate = entryDate;
             needsUpdate = true;
           }
         }
-        if(entryHrNr && entryHrNr !== (existing?.entryHrNr||'')){
-          const hrs = parseHR(colony);
-          if(!hrs.find(h=>h.nr===entryHrNr) && hrs.length<5){
-            hrs.push({nr:entryHrNr, date:entryDate});
-            colonyUpdate.honigRaeume = JSON.stringify(hrs);
-            needsUpdate = true;
-          }
-        }
+        /* Nummer unveraendert und nicht (allein) von hier: nichts anlegen, der Honigraum kann laengst geerntet sein */
+        const hrGleich = !!existing && !hrAlt && entryHrNr===(existing.entryHrNr||'');
+        const hrStand = hrNachEintrag(parseHR(colony), hrAlt, entryHrNr && !hrGleich ? {nr:entryHrNr, date:entryDate} : null);
+        if(hrStand.voll) showToast(`⚠ Honigraum ${entryHrNr} nicht am Volk eingetragen: Es hat schon 5 Honigräume.`, 0);
+        if(hrStand.geaendert){ colonyUpdate.honigRaeume = JSON.stringify(hrStand.hrs); needsUpdate = true; }
         if(needsUpdate) await putColony(colony, colonyUpdate);
       }
       await syncRequeueSafe(colonyId);
@@ -3168,6 +3256,8 @@ function entryForm(colonyId, existing, colony, allEntries) {
         }
         if(demareeVonHier) demareeZurueck(upd);
         if(blockVonHier) await blockZurueck(upd);
+        const hrStand = hrNachEintrag(parseHR(colony), hrAlt, null);
+        if(hrStand.geaendert) upd.honigRaeume = JSON.stringify(hrStand.hrs);
         await putColony(colony, upd);
       }
       await syncRequeueSafe(colonyId);
@@ -3290,10 +3380,11 @@ function entryForm(colonyId, existing, colony, allEntries) {
   wirePhotos(photos,'form-thumbs',allEntries,existing?.id, async(file, fromSaved)=>{
     const s=await settingsP;
     varroaWrap.hidden=false;
-    varroaAuto=await varroaAutoCount(file, varroaEl, varroaInp, s.varroaFotoSpeichern!=='false', varroaAuto, ()=>{
+    const auto=await varroaAutoCount(file, varroaEl, varroaInp, s.varroaFotoSpeichern!=='false', varroaAuto, ()=>{
         varroaAuto=null;
         if(!hasVarroaCount && !varroaInp.value) varroaWrap.hidden=true;
       }, fromSaved);
+    if(auto!==undefined) varroaAuto=auto;
   });
 }
 
@@ -3486,7 +3577,7 @@ async function renderAll() {
     const bIsBK = isBkName(b.name);
     if(aIsBK && !bIsBK) return 1;
     if(!aIsBK && bIsBK) return -1;
-    return a.name.localeCompare(b.name, 'de');
+    return a.name.localeCompare(b.name, 'de', {numeric:true});
   });
 
   if(all.length === 0) {
@@ -3513,7 +3604,7 @@ async function renderAll() {
         const _reqCls = _reqReasons.includes('Sanftmut') ? 'requeue-dot-sm requeue-red' : 'requeue-dot-sm requeue-orange';
         const requeue = c.requeueFlag ? `<span class="${_reqCls}" title="Umweiselung">⚠</span>` : '';
         const breed   = c.breedFlag   ? '<span class="breed-dot-sm"   title="Nachzucht">⭐</span>' : '';
-        const demaree = c.demareeStage && !c.demareeEndedAt
+        const demaree = c.demareeStage && !c.demareeEndedAt && demareeVisible(c)
           ? `<span class="all-badge all-demaree">D${esc(c.demareeStage)}</span>` : '';
         const _oxInfo = c.oxalBlockStage ? oxalBlockInfo(c) : null;
         const oxblock = _oxInfo && !_oxInfo.done
@@ -3527,9 +3618,8 @@ async function renderAll() {
         const qNr  = c.queenNr  ? `(${esc(c.queenNr)})` : '';
         const qGen = c.queenGen === 'F0' ? '👑' : (c.queenGen ? esc(c.queenGen) : '');
 
-        // Honigraume
-        const hrs = parseHR(c);
-        const hrBadge = hrs.length ? `<span class="all-badge all-hr">🍯${hrs.length}</span>` : '';
+        // Honigräume
+        const hrBadge = hrCountBadge(c, 'all-badge all-hr');
 
         // Umlarv
         let umlarvBadge = '';
@@ -3553,7 +3643,7 @@ async function renderAll() {
         return `<li class="all-row" data-colony="${c.id}" data-apiary="${c._apiaryId||c.apiaryId}">
           <div class="all-line1">
           <span class="all-head">
-          ${cols.showStatus?`<span class="all-status">${status}${cols.showFlags?requeue+breed:''}</span>`:''}
+          ${cols.showStatus||(cols.showFlags&&(requeue||breed))?`<span class="all-status">${cols.showStatus?status:''}${cols.showFlags?requeue+breed:''}</span>`:''}
           <span class="all-name">${esc(c.name)}</span>
           ${cols.showApiary?`<span class="all-sub">${esc(c._apiaryName)}</span>`:''}
           ${(cols.showQueenYear&&qBadge)||(cols.showQueenNr&&qNr)||(cols.showQueenGen&&qGen)?`<span class="all-queen">${cols.showQueenYear?qBadge:''}${cols.showQueenNr&&qNr ? qNr+' ' : ''}${cols.showQueenGen?qGen:''}</span>`:''}
@@ -3564,7 +3654,7 @@ async function renderAll() {
             ${cols.showOxalBlock?oxblock:''}
             ${cols.showUmlarv?umlarvBadge:''}
             ${cols.showWeisel&&c.weiselprobeDate?`<span class="all-badge all-weisel">🐝 ${fmtDate(c.weiselprobeDate)}</span>`:''}
-            ${cols.showKaef&&c.kaefigungDate&&(!c.koeniginFreiDate||c.koeniginFreiDate<c.kaefigungDate)?`<span class="all-badge all-kaef">${KAEFIG_SVG} ${Math.floor((Date.now()-new Date(c.kaefigungDate))/86400000)}T</span>`:''}
+            ${cols.showKaef&&c.kaefigungDate&&(!c.koeniginFreiDate||c.koeniginFreiDate<c.kaefigungDate)?`<span class="all-badge all-kaef">${KAEFIG_SVG} ${tageSeit(c.kaefigungDate)}T</span>`:''}
             ${lastEnt}${notesSnip}
           </span>
           </div>
@@ -3582,11 +3672,11 @@ async function renderAll() {
   });
 
   const printBtn = document.getElementById('print-all');
-  if(printBtn) printBtn.onclick = () => printAllList(all, settings);
+  if(printBtn) printBtn.onclick = () => printAllList(all, settings, lastEntryMap);
 }
 
 /* ---------- Druck der Alle-Liste ---------- */
-function printAllList(all, settings) {
+function printAllList(all, settings, lastEntryMap={}) {
   const STATUS_TEXT = { ok:'In Ordnung', watch:'Beobachten', varroa:'Varroa?', weak:'Schwach', dead:'Tot', dissolved:'Aufgelöst' };
   const cols = getAllCols(settings);
   const schlupfDays = parseInt(settings.schlupfDays || '11');
@@ -3594,17 +3684,18 @@ function printAllList(all, settings) {
   const today = todayInput();
   const dateStr = new Date().toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric'});
 
+  const mitStatus = cols.showFlags || cols.showDemaree || cols.showOxalBlock;
   const rows = all.map(c => {
     const flags = [];
-    if(c.requeueFlag) flags.push('Umweiselung');
-    if(c.breedFlag)   flags.push('Nachzucht');
-    if(c.demareeStage && !c.demareeEndedAt) flags.push('Demaree '+c.demareeStage);
+    if(cols.showFlags && c.requeueFlag) flags.push('Umweiselung');
+    if(cols.showFlags && c.breedFlag)   flags.push('Nachzucht');
+    if(cols.showDemaree && c.demareeStage && !c.demareeEndedAt && demareeVisible(c)) flags.push('Demaree '+c.demareeStage);
     if(cols.showOxalBlock){
       const oi = c.oxalBlockStage ? oxalBlockInfo(c) : null;
       if(oi && !oi.done) flags.push('Oxal-Block Stufe '+c.oxalBlockStage+' ('+oi.daysSinceStart+'/'+OXAL_BLOCK_DAYS+'T)');
     }
     const hrs = parseHR(c);
-    const hrTxt = hrs.length ? hrs.length+' HR' : '';
+    const hrTxt = hrs.length ? esc(hrs.length+' HR'+hrNummernText(hrs)) : '';
     let zucht = '';
     if(c.umlarvDate){
       const schlupf = addDays(c.umlarvDate, schlupfDays);
@@ -3620,10 +3711,11 @@ function printAllList(all, settings) {
     if(cols.showQueenGen)  cells.push(`<td>${esc(c.queenGen||'')}</td>`);
     if(cols.showSource)  cells.push(`<td>${esc(c.source||'')}</td>`);
     if(cols.showHr)      cells.push(`<td>${hrTxt}</td>`);
-    if(cols.showFlags)   cells.push(`<td>${esc(flags.join(', '))}</td>`);
+    if(mitStatus)        cells.push(`<td>${esc(flags.join(', '))}</td>`);
     if(cols.showUmlarv)  cells.push(`<td>${zucht}</td>`);
     if(cols.showWeisel)  cells.push(`<td>${c.weiselprobeDate?fmtDate(c.weiselprobeDate):''}</td>`);
-    if(cols.showKaef)    cells.push(`<td>${c.kaefigungDate?fmtDate(c.kaefigungDate):''}</td>`);
+    if(cols.showKaef)    cells.push(`<td>${c.kaefigungDate&&(!c.koeniginFreiDate||c.koeniginFreiDate<c.kaefigungDate)?fmtDate(c.kaefigungDate):''}</td>`);
+    if(cols.showLastEntry) cells.push(`<td>${lastEntryMap[c.id]||''}</td>`);
     if(cols.showNotes)   cells.push(`<td>${esc((c.notes||'').slice(0,40))}</td>`);
     return `<tr>${cells.join('')}</tr>`;
   }).join('');
@@ -3636,10 +3728,11 @@ function printAllList(all, settings) {
   if(cols.showQueenGen)  headers.push('Kön. Gen');
   if(cols.showSource)  headers.push('Herkunft');
   if(cols.showHr)      headers.push('HR');
-  if(cols.showFlags)   headers.push('Status');
+  if(mitStatus)        headers.push('Status');
   if(cols.showUmlarv)  headers.push('Königinnenzucht');
   if(cols.showWeisel)  headers.push('Weiselprobe');
   if(cols.showKaef)    headers.push('Käfigung');
+  if(cols.showLastEntry) headers.push('Letzter Eintrag');
   if(cols.showNotes)   headers.push('Notizen');
 
   const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Völkerübersicht ${dateStr}</title>
@@ -5114,7 +5207,7 @@ async function renderFuetterungsvorschlag() {
     const colsData = await apiGet('./api/colonies?apiaryId=' + apiaryId);
     if(veraltet() || currentApiaryId !== apiaryId) return; // inzwischen anderer Standort/andere Seite
     all = colsData.filter(c => !isBkName(c.name));
-    all.sort((a,b) => a.name.localeCompare(b.name, 'de'));
+    all.sort((a,b) => a.name.localeCompare(b.name, 'de', {numeric:true}));
     renderTable();
   };
 
@@ -5540,7 +5633,7 @@ async function renderVarroaCount() {
     const varroaEntries = await zaehlungen;
     if(veraltet() || currentApiaryId !== apiaryId) return; // inzwischen anderer Standort/andere Seite
     all = colsData.filter(c => !isBkName(c.name));
-    all.sort((a,b) => a.name.localeCompare(b.name, 'de'));
+    all.sort((a,b) => a.name.localeCompare(b.name, 'de', {numeric:true}));
     listenHinweis = ''; zaehlungenFehlen = !varroaEntries;
     lastCountMap = {};
     (varroaEntries||[]).forEach(v => { if(!lastCountMap[v.colonyId]) lastCountMap[v.colonyId] = v; });
@@ -5567,8 +5660,7 @@ async function renderVarroaCount() {
       let antsVal = false;
       const antsBtn = document.getElementById('btn-ants');
       if(antsBtn) antsVal = antsBtn.classList.contains('on');
-      // .uploaded: bei einem Fehler danach und erneutem Speichern nicht doppelt hochladen
-      const fotos = varroaAuto ? (varroaAuto.uploaded ||= await varroaAutoUpload(varroaAuto)) : [];
+      const fotos = varroaAuto ? await varroaAutoUpload(varroaAuto) : [];
       await api('POST','./api/entries',{
         neueId: neu, colonyId: c.id, date: todayInput(), type: 'Varroa-Zählung',
         notes: infoText, varroaCount: data.varroaCount || '0', varroaAnts: antsVal, photos: fotos,
@@ -5588,8 +5680,9 @@ async function renderVarroaCount() {
       const file = inp.files[0];
       inp.value = '';
       if(!file) return;
-      varroaAuto = await varroaAutoCount(file, autoEl, document.querySelector('input[name="varroaCount"]'),
+      const auto = await varroaAutoCount(file, autoEl, document.querySelector('input[name="varroaCount"]'),
         settings.varroaFotoSpeichern !== 'false', varroaAuto, () => { varroaAuto = null; });
+      if(auto !== undefined) varroaAuto = auto;
     });
     document.querySelector('input[name="varroaCount"]')?.focus();
   };
@@ -5632,7 +5725,7 @@ async function renderVarroaHistory() {
   if(veraltet()) return;
   items = items.filter(it => !isBkName(it.colonyName));
   items.sort((a,b) => {
-    const byName = a.colonyName.localeCompare(b.colonyName, 'de');
+    const byName = a.colonyName.localeCompare(b.colonyName, 'de', {numeric:true});
     if(byName !== 0) return byName;
     return b.date.localeCompare(a.date);
   });
@@ -5685,6 +5778,12 @@ async function renderVarroaHistory() {
   });
 }
 
+/* Steht im Eintrag mehr als Milbenzahl, Notiz und Fotos? 0, leer und '---' zaehlen nicht. */
+function eintragHatWeiteres(e) {
+  const belegt = (w)=>Array.isArray(w) ? w.length>0 : !!w && w!=='0' && w!=='---';
+  return [e.obs, e.temper, e.strength, e.food, e.demareeAction, e.oxalBlockAction, e.entryHrNr,
+    ...Object.values(requeueEntryExtra(e))].some(belegt);
+}
 function openVarroaEditModal(it) {
   /* Haengt am Eintrag mehr (Block, Demaree, Kaefigung, Gewicht ...), steht sein Datum auch am Volk.
      Datum und Loeschen gehoeren dann in die Stockkarte, die das Volk mit anpasst. */
@@ -5714,7 +5813,7 @@ function openVarroaEditModal(it) {
   }, async(close) => {
     /* Milbenzahl in einer Durchsicht o. ae.: nur die Zahl entfernen. Frueher verschwand der
        ganze Stockkarten-Eintrag samt Notizen und Fotos. */
-    if(it.type!=='Varroa-Zählung' || amVolk){
+    if(it.type!=='Varroa-Zählung' || amVolk || eintragHatWeiteres(it)){
       if(!confirm(`Milbenzahl aus dem Eintrag „${it.type||'ohne Art'}“ vom ${fmtDate(it.date)} entfernen? Der Eintrag selbst und seine Fotos bleiben erhalten.`)) return;
       await putEintrag(vorher, {...it, varroaCount:'', varroaAnts:0});
     } else {
@@ -5784,7 +5883,7 @@ async function renderGewicht() {
   let all = [];
   const applyFilter = () => {
     all = currentApiaryId ? fullList.filter(c => c.apiaryId === currentApiaryId) : fullList.slice();
-    all.sort((a,b) => a.name.localeCompare(b.name, 'de'));
+    all.sort((a,b) => a.name.localeCompare(b.name, 'de', {numeric:true}));
   };
   applyFilter();
 
@@ -6277,13 +6376,13 @@ async function renderVerkauf(){
   const bodyEl = document.getElementById('vk-body');
   const tabBtns = { erfassen:$('#vk-tab-erfassen'), verkaeufe:$('#vk-tab-verkaeufe'), kosten:$('#vk-tab-kosten'), produkte:$('#vk-tab-produkte') };
   const setTab = (t) => {
-    if(t!==activeTab && window._leaveGuard && window._leaveGuard() && !confirm('Ohne zu speichern verlassen?')) return;
+    if(window._leaveGuard && window._leaveGuard() && !confirm('Ohne zu speichern verlassen?')) return;
     window._leaveGuard = null;
     activeTab = t;
     Object.keys(tabBtns).forEach(k=>{ tabBtns[k].className = 'btn ' + (k===t?'btn-primary':'btn-ghost'); });
     drawTab();
   };
-  Object.keys(tabBtns).forEach(k=>tabBtns[k].onclick=()=>setTab(k));
+  Object.keys(tabBtns).forEach(k=>tabBtns[k].onclick=()=>{ if(k!==activeTab) setTab(k); });
 
   function drawTab(){
     if(activeTab==='erfassen') return drawErfassen();
@@ -6737,8 +6836,8 @@ async function renderVerkauf(){
       const summe = neueItems.reduce((a,it)=>a+it.qty*it.unitPrice, 0);
       if(Math.abs(total-s.total)>=0.005 || JSON.stringify(items)!==itemsVorher || Math.abs(total-summe)>=1){
         const adj = applyManualTotalAdjustment(neueItems, total);
-        /* Neu verteilt: Der Vermerk der vorigen Verteilung gilt nicht mehr */
-        if(adj.items!==neueItems && neueItems.some(it=>it.voll!==undefined))
+        /* Neu verteilt oder Preise von Hand zurueckgesetzt: Der Vermerk der vorigen Verteilung gilt nicht mehr */
+        if(s.items.some(it=>it.voll!==undefined) && (adj.items!==neueItems || !neueItems.some(it=>it.voll!==undefined)))
           notes = notes.split('\n').filter(z=>!/^(Rabatt|Aufpreis): -?\d+,\d\d € \(-?\d+,\d\d € → -?\d+,\d\d €\)$/.test(z.trim())).join('\n');
         neueItems = adj.items;
         if(adj.note) notes = notes ? `${notes}\n${adj.note}` : adj.note;
@@ -7245,7 +7344,7 @@ async function renderSettings() {
         <input type="checkbox" id="toggle-show-search"> <span>Suchfeld auf der Startseite</span>
       </label>
       <label class="check-item" style="margin-top:.5rem">
-        <input type="checkbox" id="toggle-hr-nrs"> <span>Honigraum-Nummern in der Völker-Übersicht</span>
+        <input type="checkbox" id="toggle-hr-nrs"> <span>Honigraum-Nummern anzeigen (Völkerliste, „Alle Völker“ und Ausdruck)</span>
       </label>
       <div class="section-h">„Alle Völker“ – Spalten</div>
       <div class="check-list" id="all-cols-cfg">
@@ -7358,12 +7457,12 @@ async function renderSettings() {
         höchstens ${BACKUP_GRACE_DAYS_FRONTEND} Tage alt ist.
         <a class="btn btn-ghost block" href="#" id="bereinigen-backup-link" style="margin-top:.5rem">Jetzt Backup erstellen</a>
       </div>
-      <button type="button" class="btn btn-danger block bereinigen-btn" id="btn-clear-fuetterung">Alle Fütterungs-Einträge entfernen</button>
+      <button type="button" class="btn btn-danger block bereinigen-btn" id="btn-clear-fuetterung">Alle Fütterungen entfernen</button>
       <button type="button" class="btn btn-danger block bereinigen-btn" id="btn-clear-honigraeume" style="margin-top:.5rem">Alle Honigräume entfernen</button>
       <button type="button" class="btn btn-danger block bereinigen-btn" id="btn-clear-demaree" style="margin-top:.5rem">Demaree-Status (Volkseinstellungen) zurücksetzen</button>
       <button type="button" class="btn btn-danger block bereinigen-btn" id="btn-clear-oxalblock" style="margin-top:.5rem">Oxalsäure-Blockbehandlung (Volkseinstellungen) zurücksetzen</button>
       <button type="button" class="btn btn-danger block bereinigen-btn" id="btn-clear-umlarv" style="margin-top:.5rem">Königinnenzucht-Datum (Volkseinstellungen) zurücksetzen</button>
-      <p class="muted" style="margin-top:.5rem">Setzt nur die Felder am Volk zurück – vorhandene Einträge in der Stockkarte bleiben erhalten.</p>`)}
+      <p class="muted" style="margin-top:.5rem">„Alle Fütterungen entfernen“ löscht Einträge, in denen nur eine Fütterung steht. Die übrigen Knöpfe setzen nur die Felder am Volk zurück – Einträge in der Stockkarte bleiben erhalten.</p>`)}
   </div>`;
   /* Sticky-Leiste (Hinweis Auto-Speichern + Setup/Backup) muss direkt unter der (ebenfalls sticky)
      Kopfzeile "einrasten" - deren Höhe ist je nach Geraet (Safe-Area-Inset oben bei
@@ -7479,7 +7578,7 @@ async function renderSettings() {
   }
 
   const nameInp = document.getElementById('apiary-name-input');
-  if(nameInp) nameInp.value = getApiaryName();
+  if(nameInp) nameInp.value = einst.betriebsname ?? getApiaryName(); // frisch vom Server, nicht der Stand beim Laden der App
   for(const [id,key] of BETRIEB_FELDER) document.getElementById(id).value = einst[key] || '';
 
   $('#add-apiary').onclick=()=>apiaryForm(null,()=>renderSettings());
@@ -7494,10 +7593,10 @@ async function renderSettings() {
   });
 
   document.getElementById('btn-clear-fuetterung')?.addEventListener('click', async () => {
-    if(!confirm('Wirklich ALLE Fütterungs-Einträge unwiderruflich entfernen?')) return;
+    if(!confirm('Wirklich ALLE Fütterungen unwiderruflich entfernen? Einträge, in denen noch mehr steht (Notizen, Fotos, Beobachtungen ...), bleiben erhalten und verlieren nur die Fütterung.')) return;
     try {
       const r = await api('POST','./api/entries/clear-fuetterung',{});
-      alert((r.deleted||0)+' Fütterungs-Einträge entfernt.');
+      alert(`${r.deleted||0} reine Fütterungs-Einträge entfernt.`+(r.geleert?`\nAus ${r.geleert} weiteren Einträgen nur die Fütterung entfernt.`:''));
       if(nav.view==='settings') renderSettings();
     } catch(err) { alert('Fehler: '+err.message); }
   });
@@ -7727,7 +7826,7 @@ async function renderSettings() {
   settingsRoot.addEventListener('change', (e)=>{ if(isAutoSaveField(e.target)) scheduleSettingsSave(); });
   settingsRoot.addEventListener('input', (e)=>{
     const t=e.target;
-    if(isAutoSaveField(t) && (t.type==='text' || t.type==='number')) scheduleSettingsSave(1200);
+    if(isAutoSaveField(t) && ['text','number','textarea'].includes(t.type)) scheduleSettingsSave(1200);
   });
   window._leaveGuard=()=>{ if(settingsSaveTimer) saveSettingsNow(); return false; };
   /* App neu geladen, geschlossen oder in den Hintergrund: Ausstehendes noch abschicken */
@@ -7811,9 +7910,9 @@ async function renderSettings() {
     if(!confirm('Backup importieren? Vorhandene Daten werden ersetzt.')){ ev.target.value=''; return; }
     try{
       const istZip = /\.zip$/i.test(file.name) || /^application\/(x-)?zip/i.test(file.type);
-      if(istZip) await api('POST','./api/restore',file,'application/zip');
-      else { const data=JSON.parse(await file.text()); await api('POST','./api/restore',data); }
-      alert('Backup importiert.'); await loadSettings(); go('apiaries');
+      const erg = istZip ? await api('POST','./api/restore',file,'application/zip')
+        : await api('POST','./api/restore',JSON.parse(await file.text()));
+      alert('Backup importiert.'+(erg?.fotosDefekt?`\n\n⚠ ${erg.fotosDefekt} beschädigte Fotos konnten nicht übernommen werden.`:'')); await loadSettings(); go('apiaries');
     }
     catch(err){alert('Import fehlgeschlagen: '+err.message);}
     finally{ ev.target.value=''; } // sonst loest dieselbe Datei beim zweiten Versuch nichts aus
@@ -7882,7 +7981,7 @@ function wireHR(colony) {
   const hrs = colony ? parseHR(colony) : [];
 
   const draw = () => {
-    if(!hrs.length){ container.innerHTML='<p class="muted">Keine Honigraume eingetragen</p>'; syncHR(); return; }
+    if(!hrs.length){ container.innerHTML='<p class="muted">Keine Honigräume eingetragen</p>'; syncHR(); return; }
     container.innerHTML = hrs.map((hr, i) => `
       <div class="hr-row">
         <span class="hr-position">${hrs.length - i}</span>

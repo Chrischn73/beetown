@@ -992,3 +992,13 @@ body.has-bottom-nav #app{padding-bottom:calc(5.5rem + var(--safe-bottom))}
 /* ---------- v2.9.41: Einstellungen mit automatischem Speichern ---------- */
 .settings-sticky-toolbar{justify-content:space-between}
 .settings-autosave-hint{font-size:.78rem; color:var(--ink-soft)}
+
+/* ---------- Bloecke im Volk-Formular (Demaree, Kaefigung ...) ----------
+   Felder gehoeren sichtbar zur Ueberschrift: Linie links, Feldnamen zurueckhaltend. */
+.form-block{border-left:3px solid var(--honey,#f5a623); padding-left:.9rem; margin:1rem 0}
+.form-block > .form-section-label{font-size:1.15rem !important; text-decoration:none; margin-bottom:.2rem}
+.form-block .lbl{color:var(--ink-soft) !important; font-weight:600 !important; font-size:.85rem !important;
+  text-decoration:none; margin-top:.6rem}
+/* Honigraum-Angabe bricht um, statt hinter "..." zu verschwinden */
+.card-sub-wrap{white-space:normal}
+.card-sub-wrap .hr-badge{white-space:nowrap; margin-left:0; padding-left:0}
