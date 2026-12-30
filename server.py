@@ -1001,26 +1001,92 @@ def _fotos_aufraeumen_schleife():
         time.sleep(FOTO_AUFRAEUMEN_INTERVALL_S)
 
 
+BLOCK_ERINNERUNG = "🧪 Blockbehandlung fällig"  # wie OXAL_BLOCK_REMINDER_MARKER in app.js
+
+
+def block_erinnerung_trennen(r, cid):
+    """Trennt ein Volk aus einer Blockbehandlungs-Erinnerung (eine Zeile je Volk, Zuordnung
+    ueber autoRefs). Liefert (uebrige Zeilen, uebrige Refs, Zeilen des Volks, Refs des Volks)."""
+    try: refs=json.loads(r["autoRefs"] or "[]")
+    except ValueError: refs=[]
+    zeilen=(r["text"] or "").split("\n"); bleiben=[]; eigene=[]; eigene_refs=[]
+    for ref in refs:
+        if not isinstance(ref,dict) or ref.get("colonyId")!=cid: bleiben.append(ref); continue
+        eigene_refs.append(ref)
+        # auch mit von Hand ergaenztem Text dahinter ("... (erst abends)"), siehe blockZeilenNr() in app.js
+        zeile=f"• {ref.get('name')}: Stufe {ref.get('stage')}"
+        treffer=[z for z in zeilen if z.strip()==zeile] or \
+                [z for z in zeilen if re.match(re.escape(zeile)+r"(?!\d)",z.strip())]
+        if treffer: zeilen.remove(treffer[0]); eigene.append(treffer[0])
+    return zeilen,bleiben,eigene,eigene_refs
+
+
+def _hat_voelker(zeilen): return any(z.strip().startswith("•") for z in zeilen)
+
+
 def block_erinnerungen_bereinigen(con, cid):
-    """Nimmt ein geloeschtes/archiviertes Volk aus den automatischen
-    Blockbehandlungs-Erinnerungen (eine Zeile je Volk, Zuordnung ueber autoRefs).
-    Ist danach kein Volk mehr uebrig, faellt die ganze Erinnerung weg."""
+    """Nimmt ein geloeschtes/archiviertes Volk aus den automatischen Blockbehandlungs-
+    Erinnerungen. Ist danach kein Volk mehr uebrig, faellt die ganze Erinnerung weg."""
     for r in con.execute("SELECT id,text,autoRefs FROM reminders WHERE autoRefs LIKE ?",(f"%{cid}%",)).fetchall():
-        try: refs=json.loads(r["autoRefs"] or "[]")
-        except ValueError: continue
-        zeilen=(r["text"] or "").split("\n"); bleiben=[]
-        for ref in refs:
-            if not isinstance(ref,dict) or ref.get("colonyId")!=cid: bleiben.append(ref); continue
-            # auch mit von Hand ergaenztem Text dahinter ("... (erst abends)"), siehe blockZeilenNr() in app.js
-            zeile=f"• {ref.get('name')}: Stufe {ref.get('stage')}"
-            treffer=[z for z in zeilen if z.strip()==zeile] or \
-                    [z for z in zeilen if re.match(re.escape(zeile)+r"(?!\d)",z.strip())]
-            if treffer: zeilen.remove(treffer[0])
-        if len(bleiben)==len(refs): continue
-        if any(z.strip().startswith("•") for z in zeilen):
+        zeilen,bleiben,_,eigene_refs=block_erinnerung_trennen(r,cid)
+        if not eigene_refs: continue
+        if _hat_voelker(zeilen):
             con.execute("UPDATE reminders SET text=?,autoRefs=? WHERE id=?",("\n".join(zeilen),json.dumps(bleiben),r["id"]))
         else:
             con.execute("DELETE FROM reminders WHERE id=?",(r["id"],))
+
+
+def block_erinnerungen_umziehen(con, cid, ziel):
+    """Volk ist an den Standort `ziel` umgezogen: Seine Zeile wandert in die Erinnerung mit
+    demselben Faelligkeitstag dort. Gibt es keine, zieht die Erinnerung um bzw. es entsteht eine neue."""
+    ort=con.execute("SELECT name FROM apiaries WHERE id=?",(ziel,)).fetchone()["name"]
+    for r in con.execute("SELECT * FROM reminders WHERE autoRefs LIKE ?",(f"%{cid}%",)).fetchall():
+        if (r["apiaryId"] or "") in ("",ziel): continue  # von Hand auf "alle Standorte" gestellt / schon dort
+        zeilen,bleiben,eigene,eigene_refs=block_erinnerung_trennen(r,cid)
+        if not eigene: continue
+        dort=next((x for x in con.execute("SELECT * FROM reminders WHERE apiaryId=? AND dueDate=?",(ziel,r["dueDate"])).fetchall()
+                   if (x["text"] or "").startswith(BLOCK_ERINNERUNG)),None)
+        rest=_hat_voelker(zeilen)
+        if not dort and not rest:
+            con.execute("UPDATE reminders SET apiaryId=?,apiaryName=? WHERE id=?",(ziel,ort,r["id"])); continue
+        if dort:
+            text=(dort["text"] or "").split("\n")
+            nr=max((i for i,z in enumerate(text) if z.strip().startswith("•")),default=0)
+            text[nr+1:nr+1]=eigene
+            try: refs=json.loads(dort["autoRefs"] or "[]")
+            except ValueError: refs=[]
+            con.execute("UPDATE reminders SET text=?,autoRefs=? WHERE id=?",
+                        ("\n".join(text),json.dumps(refs+eigene_refs),dort["id"]))
+        else:
+            zeile_einfuegen(con,"reminders",{**dict(r),"id":new_id(),"text":"\n".join([BLOCK_ERINNERUNG]+eigene),
+                                             "autoRefs":json.dumps(eigene_refs),"apiaryId":ziel,"apiaryName":ort})
+        if rest:
+            con.execute("UPDATE reminders SET text=?,autoRefs=? WHERE id=?",("\n".join(zeilen),json.dumps(bleiben),r["id"]))
+        else:
+            con.execute("DELETE FROM reminders WHERE id=?",(r["id"],))
+
+
+def name_schluessel(name):
+    """Sortierschluessel wie A–Z in der App: "Volk 9" vor "Volk 10", Gross/klein und Umlaute egal."""
+    glatt=(name or "").strip().lower().translate(str.maketrans({"ä":"a","ö":"o","ü":"u","ß":"ss"}))
+    return [int(t) if i%2 else t for i,t in enumerate(re.split(r"([0-9]+)",glatt))]
+
+
+def volk_einsortieren(con, cid):
+    """Neues, umgezogenes oder zurueckgeholtes Volk: Platz in der Voelkerliste hinter dem Volk,
+    das dem Namen nach davor kommt. Wurde am Standort noch nie sortiert (alle Nummern gleich),
+    bleibt es dabei - dann gilt ohnehin der Name."""
+    v=con.execute("SELECT name,apiaryId FROM colonies WHERE id=?",(cid,)).fetchone()
+    andere=con.execute("SELECT id,name,sortOrder FROM colonies WHERE apiaryId=? AND archived=0 AND id<>? "
+                       "ORDER BY sortOrder,name",(v["apiaryId"],cid)).fetchall()
+    nummern={a["sortOrder"] or 0 for a in andere}
+    if len(nummern)<2:
+        con.execute("UPDATE colonies SET sortOrder=? WHERE id=?",(max(nummern,default=0),cid)); return
+    neu=name_schluessel(v["name"])
+    davor=[(k,i) for i,k in enumerate(name_schluessel(a["name"]) for a in andere) if k<=neu]
+    reihe=[a["id"] for a in andere]
+    reihe.insert(max(davor)[1]+1 if davor else 0,cid)
+    for i,x in enumerate(reihe): con.execute("UPDATE colonies SET sortOrder=? WHERE id=?",(i,x))
 
 
 def futtermengen_merken(con, cid):
@@ -1698,6 +1764,7 @@ class Handler(BaseHTTPRequestHandler):
                     name=str(body.get("name") or "").strip() or (row["name"] or "").removeprefix("Archiv-") or row["name"]
                     con.execute("UPDATE colonies SET archived=0,archivedAt=NULL,name=? WHERE id=?",(name,cid))
                     if target: con.execute("UPDATE colonies SET apiaryId=? WHERE id=?",(target,cid))
+                    volk_einsortieren(con,cid)
                 con.commit(); return self._json({"ok":True})
 
             # move colony to different apiary
@@ -1710,8 +1777,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not target: return self._err(400,"apiaryId fehlt")
                 fehlt=self._bezug_fehlt(con,"colonies",{"apiaryId":target})
                 if fehlt: return self._err(404,fehlt)
-                con.execute("UPDATE colonies SET apiaryId=? WHERE id=?",(target,cid))
-                con.commit(); return self._json({"ok":True})
+                if not self._aendern(con,"colonies",cid,{"apiaryId":target}): return self._err(404,NICHT_GEFUNDEN)
+                return self._json({"ok":True})
 
             body=self._rjson()
 
@@ -1835,6 +1902,7 @@ class Handler(BaseHTTPRequestHandler):
                 # ohne Datum rutscht ein Eintrag ans Ende der Stockkarte
                 werte["date"]=datetime.now().strftime("%Y-%m-%d")
             zeile_einfuegen(con, tabelle, werte)
+            if tabelle=="colonies" and "sortOrder" not in body: volk_einsortieren(con,rid)
             if tabelle=="sirup_calc":
                 con.execute("DELETE FROM sirup_calc WHERE id NOT IN (SELECT id FROM sirup_calc ORDER BY createdAt DESC LIMIT 20)")
             con.commit(); return self._json({"id":rid})
@@ -1875,8 +1943,11 @@ class Handler(BaseHTTPRequestHandler):
         # laenger offener Tab / zweites Geraet keine Felder, die es gar nicht
         # geaendert hat. Dasselbe Feld auf zwei Geraeten: der Letzte gewinnt.
         werte=werte_aus_body(tabelle, body, "put")
-        alte_fotos=[]
-        if tabelle=="entries":
+        alte_fotos=[]; umzug=False
+        if tabelle=="colonies":
+            alt=con.execute("SELECT apiaryId,archived FROM colonies WHERE id=?",(rid,)).fetchone()
+            umzug="apiaryId" in werte and werte["apiaryId"]!=alt["apiaryId"] and not alt["archived"]
+        elif tabelle=="entries":
             old=con.execute("SELECT photos,photoIds FROM entries WHERE id=?",(rid,)).fetchone()
             alte_fotos=photo_ids(entry_photos(old)) if old else []
             if not werte.get("date"): werte.pop("date",None)  # leeres Datum: das bisherige behalten
@@ -1899,6 +1970,9 @@ class Handler(BaseHTTPRequestHandler):
             for t in ("reminders","honey_harvests"):
                 con.execute(f"UPDATE {t} SET apiaryName=? WHERE apiaryId=?",(werte["name"],rid))
         zeile_aendern(con, tabelle, rid, werte)
+        if umzug:
+            volk_einsortieren(con,rid)
+            block_erinnerungen_umziehen(con,rid,werte["apiaryId"])
         if tabelle=="entries" and "photos" in werte:
             # Altspalte leeren, sonst kaeme das letzte entfernte Foto von dort zurueck
             con.execute("UPDATE entries SET photoIds=NULL WHERE id=?",(rid,))

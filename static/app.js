@@ -1096,6 +1096,23 @@ function requeueItemVisible(item, met) {
   const removed = item?.removedCriteria || [];
   return met.some(k=>!removed.includes(k));
 }
+/* "Erledigt" schließt alle offenen Jahre des Volks: Was über den Jahreswechsel offen blieb, steht
+   in beiden Jahren, umgeweiselt wird aber nur einmal. */
+function requeueErledigt(list, auto, id, datum) {
+  new Set([...Object.keys(auto), ...Object.keys(list)]).forEach(y=>{
+    const item = list[y]?.[id];
+    if(item?.done || !requeueItemVisible(item, Object.keys(auto[y]?.[id]||{}))) return;
+    (list[y] ||= {})[id] = {...(item||{}), done:true, doneAt:datum};
+  });
+}
+/* "Wieder offen" nimmt genau das zurück: alle Jahre, die am selben Tag erledigt wurden */
+function requeueWiederOffen(list, y, id) {
+  const datum = list[y]?.[id]?.doneAt;
+  Object.entries(list).forEach(([jahr,yl])=>{
+    const item = yl[id];
+    if(item?.done && (jahr===y || (datum && item.doneAt===datum))){ item.done = false; item.doneAt = ''; }
+  });
+}
 /* Robust gegen kaputte/fremde Werte: Ein einzelnes Volk mit ungültigem requeueReasons
    darf nicht die ganze Völkerliste beim Rendern abbrechen lassen. */
 function requeueParseReasons(c) { try { const r = JSON.parse((c && c.requeueReasons) || '[]'); return Array.isArray(r) ? r : []; } catch(_) { return []; } }
@@ -1228,14 +1245,14 @@ async function renderRequeue() {
 
   const mutate = (y, id, fn) => rqNacheinander(async() => {
     const l = requeueLoadList(await apiGet('./api/settings'));
-    const yl = l[y] ||= {};
-    fn(yl, yl[id] ||= {});
+    const vorher = JSON.stringify(l[curYear]?.[id]);
+    fn(l);
     await requeueSaveList(l);
     /* erledigt/entfernt im laufenden Jahr -> Markierung am Volk aufheben */
-    if(y===curYear){
-      const it = l[y][id];
+    if(y===curYear || JSON.stringify(l[curYear]?.[id])!==vorher){
+      const it = l[curYear]?.[id];
       const c = await apiGet('./api/colonies/'+id);
-      const off = it?.done || !requeueItemVisible(it, Object.keys(auto[y]?.[id]||{}));
+      const off = it?.done || !requeueItemVisible(it, Object.keys(auto[curYear]?.[id]||{}));
       if(c && off && c.requeueFlag) await putColony(c,{...c,requeueFlag:0,requeueReasons:'[]',requeueNote:''});
     }
     if(nav.view==='requeue') renderRequeue();
@@ -1246,12 +1263,12 @@ async function renderRequeue() {
     go('colony',{colonyId:c.id, apiaryId:c.apiaryId, from:'requeue', fromParams:{restoreScrollY:window.scrollY}});
   });
   app.querySelectorAll('[data-rq-done]').forEach(b=>b.onclick=()=>{ const [y,id]=split(b.dataset.rqDone);
-    mutate(y,id,(yl,it)=>{ it.done=true; it.doneAt=todayInput(); }); });
+    mutate(y,id,(l)=>requeueErledigt(l, auto, id, todayInput())); });
   app.querySelectorAll('[data-rq-undo]').forEach(b=>b.onclick=()=>{ const [y,id]=split(b.dataset.rqUndo);
-    mutate(y,id,(yl,it)=>{ it.done=false; it.doneAt=''; }); });
+    mutate(y,id,(l)=>requeueWiederOffen(l, y, id)); });
   app.querySelectorAll('[data-rq-del]').forEach(b=>b.onclick=()=>{ const [y,id]=split(b.dataset.rqDel);
     if(!confirm(`${colById[id]?.name||'Volk'} aus der Umweiselungsliste ${y} entfernen?`)) return;
-    mutate(y,id,(yl,it)=>{ it.removedCriteria=Object.keys(auto[y]?.[id]||{}); it.manual=null; it.done=false; it.doneAt=''; }); });
+    mutate(y,id,(l)=>{ const it=(l[y] ||= {})[id] ||= {}; it.removedCriteria=Object.keys(auto[y]?.[id]||{}); it.manual=null; it.done=false; it.doneAt=''; }); });
   $('#rq-add').onclick=()=>{
     const opts = colonies.slice().sort((a,b)=>a.name.localeCompare(b.name,'de',{numeric:true}))
       .map(c=>[c.id, `${c.name} (${c._apiaryName||''})`]);
@@ -7327,12 +7344,16 @@ async function restoreColony(colonyId) {
   if(!geladen) return;
   const [apiaries,aktive,archiv]=geladen;
   if(apiaries.length===0){alert('Bitte zuerst einen Standort anlegen.');return;}
-  const name=(archiv.find((c)=>c.id===colonyId)?.name||'').replace(/^Archiv-/,'');
+  const volk=archiv.find((c)=>c.id===colonyId);
+  const name=(volk?.name||'').replace(/^Archiv-/,'');
+  /* Vorauswahl: der Standort, an dem das Volk stand. Gibt es ihn nicht mehr, muss gewählt werden. */
+  const ort=apiaries.find((a)=>a.id===volk?.apiaryId) || (apiaries.length===1 ? apiaries[0] : null);
   const back=openModal('Wiederherstellen',`${field('Name','name',name,true)}
     <div class="hr-doppelt" id="name-doppelt" role="status" hidden></div>
-    <p class="muted">An welchen Standort?</p>${selectField('Standort','apiaryId',apiaries[0].id,apiaries.map((a)=>[a.id,a.name]))}`,
+    <p class="muted">An welchen Standort?</p>${selectField('Standort','apiaryId',ort?.id||'',[...(ort?[]:[['','— bitte wählen —']]),...apiaries.map((a)=>[a.id,a.name])])}`,
     async(data,close)=>{
       if(!data.name.trim()) return alert('Bitte einen Namen eingeben.');
+      if(!data.apiaryId) return alert('Bitte einen Standort auswählen.');
       await api('POST','./api/colonies/'+colonyId+'/restore',{apiaryId:data.apiaryId,name:data.name.trim()});
       close(); if(nav.view==='archive') renderArchive();
     },null);
