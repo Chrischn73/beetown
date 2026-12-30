@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.84';
+const APP_VERSION = 'v2.9.85';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -894,7 +894,8 @@ function parseHR(colony) {
 }
 /* Honigraeume am Volk nach dem Speichern/Loeschen eines Eintrags. alt: was der Eintrag bisher
    angelegt hatte, neu: was er jetzt angibt. Neue kommen nach oben (Listenanfang).
-   Nummer '--' = ohne Nummer: Davon darf ein Volk mehrere haben, zugeordnet wird uebers Datum. */
+   Nummer '--' = ohne Nummer: Davon darf ein Volk mehrere haben, zugeordnet wird uebers Datum.
+   Doppelte Nummern werden mitgezaehlt: Gefragt wurde schon im Honigraum-Fenster (hrTreffer). */
 function hrNachEintrag(hrs, alt, neu) {
   const nrVon = h=>h.nr||'--';
   const gleich = !!alt && !!neu && alt.nr===neu.nr;
@@ -902,13 +903,42 @@ function hrNachEintrag(hrs, alt, neu) {
   const i = alt ? hrs.findIndex(h=>nrVon(h)===alt.nr && h.date===alt.date) : -1;
   const liste = hrs.slice();
   if(gleich){ if(i>=0) liste[i] = {...liste[i], date:neu.date}; return {hrs:liste, geaendert:i>=0}; }
-  const schonDa = !!neu && neu.nr!=='--' && hrs.some(h=>h.nr===neu.nr);
-  if(i>=0) liste.splice(i, 1, ...(neu && !schonDa ? [neu] : []));
-  else if(neu && !schonDa){
+  if(i>=0) liste.splice(i, 1, ...(neu ? [neu] : []));
+  else if(neu){
     if(liste.length>=5) return {hrs, geaendert:false, voll:true};
     liste.unshift(neu);
   } else return {hrs, geaendert:false};
   return {hrs:liste, geaendert:true};
+}
+/* Wo steht diese Nummer schon? "7" und "07" sind dieselbe, ohne Nummer gibt es keine Treffer.
+   ohne: {id, nr, date} - dieser eine Honigraum zaehlt nicht mit (der, der gerade geaendert wird). */
+function hrTreffer(voelker, nr, ohne) {
+  const norm = n=>String(n||'').trim().toUpperCase().replace(/^0+(?=\d)/,'').replace(/^-*$/,'');
+  const gesucht = norm(nr), treffer = [];
+  if(!gesucht) return treffer;
+  voelker.forEach(v=>{
+    const hrs = parseHR(v);
+    if(ohne && v.id===ohne.id){
+      const i = hrs.findIndex(h=>(h.nr||'--')===ohne.nr && h.date===ohne.date);
+      if(i>=0) hrs.splice(i,1);
+    }
+    hrs.filter(h=>norm(h.nr)===gesucht).forEach(h=>treffer.push({id:v.id, name:v.name, ort:v.apiaryName, date:h.date}));
+  });
+  return treffer;
+}
+/* hierId: Volk, das gerade offen ist */
+const hrTrefferHTML = (nr, treffer, hierId) => `⚠ HR ${esc(nr)} ist schon vorhanden:<ul>${treffer.map(t=>
+  `<li>${t.id===hierId ? 'an diesem Volk' : `<b>${esc(t.name)}</b>${t.ort?` (${esc(t.ort)})`:''}`}${t.date?`, seit ${fmtDate(t.date)}`:''}</li>`).join('')}</ul>`;
+/* Hinweis im Honigraum-Fenster mit Knopf, um die Nummer trotzdem anzulegen */
+function hrDoppeltHinweis(back, nr, treffer, hierId, trotzdem) {
+  back.querySelector('.hr-doppelt')?.remove();
+  const box = document.createElement('div');
+  box.className = 'hr-doppelt'; box.setAttribute('role','alert');
+  box.innerHTML = hrTrefferHTML(nr, treffer, hierId)+'<button type="button" class="btn btn-ghost btn-sm">Trotzdem anlegen</button>';
+  box.querySelector('button').onclick = trotzdem;
+  const inp = back.querySelector('[name=hrNr]');
+  inp.after(box);
+  inp.addEventListener('input', ()=>box.remove(), {once:true});
 }
 const hrNummern = (hrs) => hrs.slice().reverse().map(h => h.nr || '--').join(', ');
 /* " (03, 07)" - leer, wenn die Nummern in den Einstellungen abgeschaltet sind */
@@ -3104,8 +3134,9 @@ function entryForm(colonyId, existing, colony, allEntries) {
   const gewichtVonHier = !!existing && !!colony && !!existingExtra.gewicht && colony.currentWeightDate===existing.date
     && parseFloat(colony.currentWeight)===parseFloat(existingExtra.gewicht);
   /* Honigraum, den dieser Eintrag am Volk angelegt hat (nicht, wenn ihn im selben Jahr ein zweiter nennt;
-     ohne Nummer hat jeder Eintrag seinen eigenen) */
-  const hrAlt = existing?.entryHrNr && !(existing.entryHrNr!=='--' && (allEntries||[]).some(e=>e.id!==existing.id && e.entryHrNr===existing.entryHrNr
+     ohne Nummer und bei doppelt angelegter Nummer hat jeder Eintrag seinen eigenen) */
+  const hrAlt = existing?.entryHrNr && !(existing.entryHrNr!=='--'
+      && parseHR(colony||{}).filter(h=>h.nr===existing.entryHrNr).length<2 && (allEntries||[]).some(e=>e.id!==existing.id && e.entryHrNr===existing.entryHrNr
       && (e.date||'').slice(0,4)===(existing.date||'').slice(0,4)))
     ? {nr:existing.entryHrNr, date:existing.date} : null;
   /* Ebenso Demaree- und Block-Stufe. Wird die Aktion entfernt, gilt wieder die Stufe davor
@@ -3406,7 +3437,15 @@ function entryForm(colonyId, existing, colony, allEntries) {
       <label class="lbl">HR-Nummer</label>
       <input class="inp" name="hrNr" type="text" maxlength="2" placeholder="--" value="${entryHrNr==='--'?'':esc(entryHrNr)}">
       <p class="muted">Leer lassen = Honigraum ohne Nummer</p>`,
-      (data,close)=>setzeHr(data.hrNr.trim().replace(/^-*$/,'--'),close),
+      async(data,close)=>{
+        const nr=data.hrNr.trim().replace(/^-*$/,'--');
+        /* Unveraendert (oder wieder wie gespeichert): nicht noch einmal fragen */
+        if(nr!=='--' && nr!==entryHrNr && nr!==existing?.entryHrNr){
+          const treffer=hrTreffer(await apiGet('./api/colonies?alle=1'), nr, hrAlt && {id:colonyId, ...hrAlt});
+          if(treffer.length) return hrDoppeltHinweis(hrModal, nr, treffer, colonyId, ()=>setzeHr(nr,close));
+        }
+        return setzeHr(nr,close);
+      },
       entryHrNr ? (close)=>setzeHr('',close) : null);
     if(entryHrNr) hrModal.querySelector('#m-del').textContent='Kein Honigraum';
   };
@@ -8059,6 +8098,16 @@ function wireHR(colony) {
   const container = document.getElementById('hr-list');
   if (!container) return;
   const hrs = colony ? parseHR(colony) : [];
+  const hierId = colony?.id || '';
+  const geaendert = new Set(); // Honigraeume, deren Nummer hier von Hand geaendert wurde
+  let andere = [];             // alle anderen Voelker, fuer den Hinweis auf doppelte Nummern
+  const ladeAndere = async()=>{ andere=(await apiGet('./api/colonies?alle=1')).filter(v=>v.id!==hierId); };
+  const trefferFuer = (nr, ausser) => hrTreffer([{id:hierId, honigRaeume:JSON.stringify(hrs.filter(h=>h!==ausser))}, ...andere], nr);
+  const zeigeDoppelte = () => container.querySelectorAll('.hr-doppelt').forEach((box)=>{
+    const hr = hrs[+box.dataset.i], treffer = geaendert.has(hr) ? trefferFuer(hr.nr, hr) : [];
+    box.hidden = !treffer.length;
+    box.innerHTML = treffer.length ? hrTrefferHTML(hr.nr, treffer, hierId)+'Beim Speichern wird sie doppelt gezählt.' : '';
+  });
 
   const draw = () => {
     if(!hrs.length){ container.innerHTML='<p class="muted">Keine Honigräume eingetragen</p>'; syncHR(); return; }
@@ -8072,13 +8121,14 @@ function wireHR(colony) {
         <span class="hr-nr">Nr. <input class="inp hr-nr-inp" data-i="${i}" maxlength="2" value="${esc(hr.nr||'--')}" style="width:3rem;display:inline;padding:.1rem .3rem"></span>
         <input class="inp hr-date-inp" data-i="${i}" type="date" value="${esc(hr.date||'')}" style="width:9rem;display:inline;padding:.1rem .3rem">
         <button type="button" class="btn btn-ghost btn-sm hr-del" data-i="${i}">✕</button>
-      </div>`).join('');
+      </div>
+      <div class="hr-doppelt" data-i="${i}" hidden></div>`).join('');
     container.querySelectorAll('.hr-del').forEach((b)=>b.onclick=()=>{ hrs.splice(+b.dataset.i,1); draw(); updateAddBtn(); });
-    container.querySelectorAll('.hr-nr-inp').forEach((inp)=>inp.oninput=()=>{ hrs[+inp.dataset.i].nr=inp.value; syncHR(); });
+    container.querySelectorAll('.hr-nr-inp').forEach((inp)=>inp.oninput=()=>{ const hr=hrs[+inp.dataset.i]; hr.nr=inp.value; geaendert.add(hr); syncHR(); zeigeDoppelte(); });
     container.querySelectorAll('.hr-date-inp').forEach((inp)=>inp.onchange=()=>{ hrs[+inp.dataset.i].date=inp.value; syncHR(); });
     container.querySelectorAll('.hr-up').forEach((b)=>b.onclick=()=>{ const i=+b.dataset.i; if(i>0){[hrs[i-1],hrs[i]]=[hrs[i],hrs[i-1]];draw();} });
     container.querySelectorAll('.hr-down').forEach((b)=>b.onclick=()=>{ const i=+b.dataset.i; if(i<hrs.length-1){[hrs[i],hrs[i+1]]=[hrs[i+1],hrs[i]];draw();} });
-    syncHR();
+    syncHR(); zeigeDoppelte();
   };
   const syncHR = () => {
     let inp = document.getElementById('hr-data-input');
@@ -8088,14 +8138,25 @@ function wireHR(colony) {
   const updateAddBtn = () => { const btn=document.getElementById('btn-add-hr'); if(btn) btn.style.display=hrs.length>=5?'none':''; };
   const addBtn = document.getElementById('btn-add-hr');
   if(addBtn) addBtn.onclick=()=>{
-    openModal('Honigraum hinzufügen',`
+    const back=openModal('Honigraum hinzufügen',`
       <label class="lbl">Nummer (2-stellig)</label>
-      <input class="inp" name="hrNr" type="text" maxlength="2" placeholder="z. B. 01" value="">
+      <input class="inp" name="hrNr" type="text" maxlength="2" placeholder="leer = ohne Nummer" value="">
       <label class="lbl">Datum</label>
       <input class="inp" name="hrDate" type="date" value="${todayInput()}">`,
-      (data,close)=>{ hrs.unshift({nr:data.hrNr||'--',date:data.hrDate||todayInput()}); draw(); updateAddBtn(); close(); return Promise.resolve(); },null);
+      async(data,close)=>{
+        const nr=data.hrNr.trim().replace(/^-*$/,'--');
+        /* Datum erst beim Anlegen lesen: Es kann nach dem Hinweis noch geaendert werden */
+        const anlegen=()=>{ hrs.unshift({nr,date:back.querySelector('[name=hrDate]').value||todayInput()}); draw(); updateAddBtn(); close(); };
+        if(nr!=='--'){
+          await ladeAndere();
+          const treffer=trefferFuer(nr);
+          if(treffer.length) return hrDoppeltHinweis(back, nr, treffer, hierId, anlegen);
+        }
+        anlegen();
+      },null);
   };
   draw();
+  ladeAndere().then(zeigeDoppelte).catch(()=>{}); // ohne Netz scheitert spaetestens das Speichern sichtbar
 }
 
 /* Abdruck des Formularinhalts, um beim Schliessen zu erkennen, ob ungespeichert geaendert
