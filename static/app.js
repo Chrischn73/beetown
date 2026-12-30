@@ -889,6 +889,7 @@ function getAllCols(settings) {
 }
 
 /* ---------- Honigräume ---------- */
+const HR_MAX = 8; // hoechstens so viele Honigraeume pro Volk
 function parseHR(colony) {
   try { return JSON.parse(colony.honigRaeume || '[]'); } catch(_) { return []; }
 }
@@ -905,7 +906,7 @@ function hrNachEintrag(hrs, alt, neu) {
   if(gleich){ if(i>=0) liste[i] = {...liste[i], date:neu.date}; return {hrs:liste, geaendert:i>=0}; }
   if(i>=0) liste.splice(i, 1, ...(neu ? [neu] : []));
   else if(neu){
-    if(liste.length>=5) return {hrs, geaendert:false, voll:true};
+    if(liste.length>=HR_MAX) return {hrs, geaendert:false, voll:true};
     liste.unshift(neu);
   } else return {hrs, geaendert:false};
   return {hrs:liste, geaendert:true};
@@ -2810,7 +2811,7 @@ async function colonyForm(apiaryId, existing) {
     <div class="form-block">
     <div class="form-section-label">Honigräume</div>
     <div id="hr-list"></div>
-    <button type="button" class="btn btn-ghost" id="btn-add-hr" style="${parseHR(existing||{}).length>=5?'display:none':''}">+ Honigraum hinzufügen</button>
+    <button type="button" class="btn btn-ghost" id="btn-add-hr" style="${parseHR(existing||{}).length>=HR_MAX?'display:none':''}">+ Honigraum hinzufügen</button>
     </div>
     <hr class="form-divider">
     <div class="form-block">
@@ -3318,7 +3319,7 @@ function entryForm(colonyId, existing, colony, allEntries) {
         /* Nummer unveraendert und nicht (allein) von hier: nichts anlegen, der Honigraum kann laengst geerntet sein */
         const hrGleich = !!existing && !hrAlt && entryHrNr===(existing.entryHrNr||'');
         const hrStand = hrNachEintrag(parseHR(colony), hrAlt, entryHrNr && !hrGleich ? {nr:entryHrNr, date:entryDate} : null);
-        if(hrStand.voll) showToast(`⚠ Honigraum ${entryHrNr==='--'?'ohne Nummer':entryHrNr} nicht am Volk eingetragen: Es hat schon 5 Honigräume.`, 0);
+        if(hrStand.voll) showToast(`⚠ Honigraum ${entryHrNr==='--'?'ohne Nummer':entryHrNr} nicht am Volk eingetragen: Es hat schon ${HR_MAX} Honigräume.`, 0);
         if(hrStand.geaendert){ colonyUpdate.honigRaeume = JSON.stringify(hrStand.hrs); needsUpdate = true; }
         if(needsUpdate) await putColony(colony, colonyUpdate);
       }
@@ -8135,7 +8136,7 @@ function wireHR(colony) {
     if (!inp) { inp=document.createElement('input'); inp.type='hidden'; inp.name='honigRaeume'; inp.id='hr-data-input'; container.parentNode.appendChild(inp); }
     inp.value = JSON.stringify(hrs);
   };
-  const updateAddBtn = () => { const btn=document.getElementById('btn-add-hr'); if(btn) btn.style.display=hrs.length>=5?'none':''; };
+  const updateAddBtn = () => { const btn=document.getElementById('btn-add-hr'); if(btn) btn.style.display=hrs.length>=HR_MAX?'none':''; };
   const addBtn = document.getElementById('btn-add-hr');
   if(addBtn) addBtn.onclick=()=>{
     const back=openModal('Honigraum hinzufügen',`

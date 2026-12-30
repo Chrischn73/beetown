@@ -32,7 +32,7 @@ def test_honigraum_ohne_nummer():
         code = re.search(r"function hrNachEintrag[\s\S]*?\n}", f.read()).group(0)
 
     def f(hrs, alt, neu):
-        js = f"{code}; console.log(JSON.stringify(hrNachEintrag({json.dumps(hrs)},{json.dumps(alt)},{json.dumps(neu)})))"
+        js = f"const HR_MAX=8; {code}; console.log(JSON.stringify(hrNachEintrag({json.dumps(hrs)},{json.dumps(alt)},{json.dumps(neu)})))"
         return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
 
     mai, juni = {"nr": "--", "date": "2026-05-01"}, {"nr": "--", "date": "2026-06-01"}

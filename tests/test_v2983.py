@@ -302,7 +302,7 @@ def test_tage_seit_und_vergessenes_demaree():
 @braucht_node
 def test_honigraum_folgt_dem_eintrag():
     hrs = [{"nr": "02", "date": "2026-05-09"}, {"nr": "30", "date": "2026-05-01"}, {"nr": "01", "date": "2026-04-01"}]
-    f = lambda alt, neu, h=hrs: _js(["hrNachEintrag"], f"return hrNachEintrag({json.dumps(h)},{json.dumps(alt)},{json.dumps(neu)})")  # noqa: E731
+    f = lambda alt, neu, h=hrs: _js(["hrNachEintrag"], f"globalThis.HR_MAX=8; return hrNachEintrag({json.dumps(h)},{json.dumps(alt)},{json.dumps(neu)})")  # noqa: E731
     alt, neu = {"nr": "30", "date": "2026-05-01"}, {"nr": "03", "date": "2026-05-01"}
     assert [h["nr"] for h in f(alt, neu)["hrs"]] == ["02", "03", "01"]
     assert [h["nr"] for h in f(alt, None)["hrs"]] == ["02", "01"]
@@ -310,8 +310,9 @@ def test_honigraum_folgt_dem_eintrag():
     assert f(alt, alt)["geaendert"] is False
     assert f({"nr": "77", "date": "x"}, None)["geaendert"] is False                    # laengst geerntet
     assert f(alt, dict(alt, date="2026-05-02"))["hrs"][1]["date"] == "2026-05-02"
-    voll = f(None, neu, [{"nr": str(i), "date": "x"} for i in range(5)])
+    voll = f(None, neu, [{"nr": str(i), "date": "x"} for i in range(8)])
     assert voll["voll"] and not voll["geaendert"]
+    assert len(f(None, neu, [{"nr": str(i), "date": "x"} for i in range(7)])["hrs"]) == 8
 
 
 @braucht_node
