@@ -118,7 +118,7 @@ def test_letztes_foto_aus_altspalte_bleibt_entfernt(app):
 
 @braucht_node
 def test_betrag_verteilen_bleibt_auf_den_cent_genau():
-    erg = _js(["applyManualTotalAdjustment"], "globalThis.fmtEUR=String;" + """
+    erg = _js(["applyManualTotalAdjustment", "anpassungsVermerk"], "globalThis.fmtEUR=String;" + """
         const p=(id,qty,unitPrice,x={})=>({productId:id,productName:id,qty,unitPrice,...x});
         const falsch=[], summe=l=>Math.round(l.reduce((s,i)=>s+i.qty*i.unitPrice,0)*100)/100;
         const saetze=[[p('a',3,9.5),p('b',2,0)],[p('a',1,7),p('b',5,3.33),p('c',1,-2)],[p('a',7,5.99)]];
@@ -135,7 +135,7 @@ def test_betrag_verteilen_bleibt_auf_den_cent_genau():
 
 @braucht_node
 def test_betrag_verteilen_behaelt_glasgroesse():
-    erg = _js(["applyManualTotalAdjustment"], "globalThis.fmtEUR=String;" + """
+    erg = _js(["applyManualTotalAdjustment", "anpassungsVermerk"], "globalThis.fmtEUR=String;" + """
         return applyManualTotalAdjustment([{productId:'a',productName:'Raps',qty:2,unitPrice:9,sizeGrams:500,kind:'honig'}], 15).items""")
     assert [(i["qty"], i["unitPrice"], i["sizeGrams"], i["kind"]) for i in erg] == [(1, 6, 500, "honig"), (1, 9, 500, "honig")]
 
@@ -150,7 +150,7 @@ def test_monatliche_erinnerung_nimmt_termin_im_selben_monat():
 
 @braucht_node
 def test_betrag_nach_tippfehler_korrigiert_stellt_preise_wieder_her():
-    erg = _js(["applyManualTotalAdjustment"], """
+    erg = _js(["applyManualTotalAdjustment", "anpassungsVermerk"], """
         globalThis.fmtEUR=String;
         const start=[{productId:'a',productName:'a',qty:2,unitPrice:9},{productId:'b',productName:'b',qty:1,unitPrice:2.5},{productId:'c',productName:'c',qty:1,unitPrice:0}];
         const lauf=(...b)=>b.reduce((l,x)=>applyManualTotalAdjustment(l,x).items,start);

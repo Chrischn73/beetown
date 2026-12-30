@@ -2153,21 +2153,13 @@ function ladeSuchDaten() {
     apiGet('./api/reminders'),
   ]);
 }
-/* Passt der Suchtext? "Futter: Mittel" sucht den Wert nur im Abschnitt "Futter: ..." (die Abschnitte
-   trennt " · "), alles vor dem Feldnamen wie bisher irgendwo. */
-function sucheTrifft(blob, query) {
-  const text = blob.toLowerCase(), q = query.trim().toLowerCase();
-  const felder = [...q.matchAll(/(^|\s)([a-zäöüß][a-zäöüß-]*:)/g)];
-  const woerter = (t)=>t.split(/\s+/).filter(Boolean);
-  const frei = felder.length ? q.slice(0, felder[0].index) : q;
-  if(!woerter(frei).every((t)=>text.includes(t))) return false;
-  return felder.every((f,i)=>{
-    const wert = woerter(q.slice(f.index+f[0].length, felder[i+1]?.index));
-    return text.split(' · ').some((teil)=>{
-      const pos = teil.indexOf(f[2]);
-      return pos>=0 && wert.every((t)=>teil.slice(pos+f[2].length).includes(t));
-    });
-  });
+/* Passt der Suchtext zu den Abschnitten (teile)? Bei "Futter: Mittel" muss das Wort hinter dem
+   Doppelpunkt im Abschnitt "Futter: ..." stehen, alle uebrigen Woerter irgendwo. */
+function sucheTrifft(teile, query) {
+  const klein = teile.map((t)=>t.toLowerCase()), felder = [];
+  const frei = query.toLowerCase().replace(/(^|\s)([a-zäöüß][a-zäöüß-]*:)\s*(\S*)/g, (_,v,feld,wert)=>{ felder.push([feld,wert]); return ' '; });
+  return frei.split(/\s+/).filter(Boolean).every((w)=>klein.some((t)=>t.includes(w)))
+    && felder.every(([feld,wert])=>klein.some((t)=>{ const pos=t.indexOf(feld); return pos>=0 && t.slice(pos+feld.length).includes(wert); }));
 }
 function performSearch(query, daten) {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -2179,16 +2171,15 @@ function performSearch(query, daten) {
 
   const allColonies = activeColonies.concat(archivedColonies);
 
-  const addIfMatch = (blob, entry) => {
-    if(sucheTrifft(blob, query)){
-      entry.snippet = makeSnippet(blob, terms[0]);
+  const addIfMatch = (teile, entry) => {
+    if(sucheTrifft(teile, query)){
+      entry.snippet = makeSnippet(teile.join(' · '), terms[0]);
       results.push(entry);
     }
   };
 
   apiaries.forEach((a)=>{
-    const blob = [a.name, a.location, a.notes].filter(Boolean).join(' · ');
-    addIfMatch(blob, {kind:'apiary', title:a.name, sub:'Standort', ref:a});
+    addIfMatch([a.name, a.location, a.notes].filter(Boolean), {kind:'apiary', title:a.name, sub:'Standort', ref:a});
   });
 
   allColonies.forEach((c)=>{
@@ -2203,7 +2194,7 @@ function performSearch(query, daten) {
       c.notes ? 'Notizen: '+c.notes : '',
       c.archived ? 'Archiviert' : '',
     ].filter(Boolean);
-    addIfMatch(parts.join(' · '), {
+    addIfMatch(parts, {
       kind:'colony', title:c.name,
       sub:'Volk'+(c.apiaryName?' · '+c.apiaryName:'')+(c.archived?' · archiviert':''),
       ref:c,
@@ -2232,7 +2223,7 @@ function performSearch(query, daten) {
       e.colonyName ? 'Volk: '+e.colonyName : '',
       e.apiaryName ? 'Standort: '+e.apiaryName : '',
     ].filter(Boolean);
-    addIfMatch(parts.join(' · '), {
+    addIfMatch(parts, {
       kind:'entry', title:(e.colonyName||'?')+' · '+(e.type||'Eintrag')+' · '+fmtDate(e.date),
       sub:'Eintrag'+(e.apiaryName?' · '+e.apiaryName:''),
       ref:e,
@@ -2241,12 +2232,12 @@ function performSearch(query, daten) {
 
   reminders.forEach((r)=>{
     const parts=[r.text, r.apiaryName?'Standort: '+r.apiaryName:'', r.dueDate?'Fällig: '+fmtDate(r.dueDate):''].filter(Boolean);
-    addIfMatch(parts.join(' · '), {kind:'reminder', title:r.text, sub:'Erinnerung'+(r.apiaryName?' · '+r.apiaryName:''), ref:r});
+    addIfMatch(parts, {kind:'reminder', title:r.text, sub:'Erinnerung'+(r.apiaryName?' · '+r.apiaryName:''), ref:r});
   });
 
   honeyList.forEach((h)=>{
     const parts=[h.tracht, h.apiaryName?'Standort: '+h.apiaryName:'', h.notizen, h.year?'Jahr: '+h.year:'', h.menge?'Menge: '+String(h.menge).replace('.',',')+' kg':''].filter(Boolean);
-    addIfMatch(parts.join(' · '), {kind:'honey', title:(h.tracht||'Ernte')+' '+h.year, sub:'Honigernte'+(h.apiaryName?' · '+h.apiaryName:''), ref:h});
+    addIfMatch(parts, {kind:'honey', title:(h.tracht||'Ernte')+' '+h.year, sub:'Honigernte'+(h.apiaryName?' · '+h.apiaryName:''), ref:h});
   });
 
   return results;
@@ -3014,6 +3005,29 @@ function demareeNeueStufe(c, laeuft, stufe, datum) {
   if(stand > datum && (!laeuft || datum < addDays(stand,-60))) return {};
   return {demareeStage:String(stufe), demareedAt: laeuft && stand > datum ? stand : datum, demareeEndedAt:''};
 }
+/* Neuestes Verfahren aus den Eintraegen mit einer Stufe (feld): hoechste Stufe, erstes und letztes Datum.
+   Ein neues beginnt, sobald `tage` vergangen sind - seit Beginn (abStart) oder seit der letzten Stufe. */
+function stufenStand(eintraege, feld, tage, abStart) {
+  let g = [];
+  eintraege.filter(e=>e.date && e[feld]).sort((a,b)=>a.date.localeCompare(b.date)).forEach(e=>{
+    if(g.length && e.date >= addDays(g[abStart ? 0 : g.length-1].date, tage)) g = [];
+    g.push(e);
+  });
+  return g.length ? {stufe:Math.max(...g.map(e=>parseInt(e[feld])||1)), start:g[0].date, letzte:g[g.length-1].date, ids:g.map(e=>e.id)} : null;
+}
+/* Eintrag mit Stufe umdatiert (datum) oder entfernt (datum leer): neuer Stand am Volk. Nur wenn das Volk
+   bisher genau das zeigt, was die Eintraege ergeben - von Hand Gesetztes liefert null, ebenso, wenn vom
+   Verfahren kein Eintrag uebrig ist. stand: {stufe, start, letzte} am Volk. */
+function stufenNachziehen(stand, andere, eintrag, datum, feld, tage, abStart) {
+  const davor = stufenStand([...andere, eintrag], feld, tage, abStart);
+  const danach = stufenStand(datum ? [...andere, {...eintrag, date:datum}] : andere, feld, tage, abStart);
+  if(!davor || !danach || davor.stufe!==(parseInt(stand.stufe)||0) || davor.letzte!==stand.letzte) return null;
+  const gemeinsam = danach.ids.some(id=>id!==eintrag.id && davor.ids.includes(id));
+  if(!gemeinsam && !danach.ids.includes(eintrag.id)) return null;
+  /* Beginn von Hand am Volk gesetzt: bleibt, solange es dasselbe Verfahren ist */
+  const start = gemeinsam && stand.start && stand.start!==davor.start ? stand.start : danach.start;
+  return {stufe:String(danach.stufe), start, letzte:danach.letzte};
+}
 function blockNeueStufe(c, stufe, datum) {
   const start = c.oxalBlockStage ? (c.oxalBlockStartAt || c.oxalBlockLastAt || '') : '';
   const letzte = c.oxalBlockStage ? (c.oxalBlockLastAt || start) : '';
@@ -3068,12 +3082,13 @@ function entryForm(colonyId, existing, colony, allEntries) {
   /* Stammt das am Volk stehende Gewicht von diesem Eintrag? */
   const gewichtVonHier = !!existing && !!colony && !!existingExtra.gewicht && colony.currentWeightDate===existing.date
     && parseFloat(colony.currentWeight)===parseFloat(existingExtra.gewicht);
-  /* Honigraum, den dieser Eintrag am Volk angelegt hat (nicht, wenn ihn ein zweiter ebenso nennt) */
-  const hrAlt = existing?.entryHrNr && !(allEntries||[]).some(e=>e.id!==existing.id && e.entryHrNr===existing.entryHrNr && e.date===existing.date)
+  /* Honigraum, den dieser Eintrag am Volk angelegt hat (nicht, wenn ihn im selben Jahr ein zweiter nennt) */
+  const hrAlt = existing?.entryHrNr && !(allEntries||[]).some(e=>e.id!==existing.id && e.entryHrNr===existing.entryHrNr
+      && (e.date||'').slice(0,4)===(existing.date||'').slice(0,4))
     ? {nr:existing.entryHrNr, date:existing.date} : null;
   /* Ebenso Demaree- und Block-Stufe. Wird die Aktion entfernt, gilt wieder die Stufe davor
      (bei Stufe 1: kein Verfahren). Ein beendetes Demaree bleibt, wie es ist. */
-  const demareeVonHier = !!existing?.demareeAction && demareeLaeuft
+  const demareeVonHier = !!existing?.demareeAction && !!colony?.demareeStage && !colony.demareeEndedAt
     && String(colony.demareeStage)===String(existing.demareeAction) && colony.demareedAt===existing.date;
   const blockVonHier = !!existing?.oxalBlockAction && !!colony?.oxalBlockStage
     && String(colony.oxalBlockStage)===String(existing.oxalBlockAction) && colony.oxalBlockLastAt===existing.date;
@@ -3089,12 +3104,34 @@ function entryForm(colonyId, existing, colony, allEntries) {
   /* Erinnerung an die naechste Stufe neu setzen; ist der Block (auch mit dem neuen Stand) vorbei, nur aufraeumen */
   const blockErinnerung = (upd) => scheduleOxalBlockReminder(colony, upd.oxalBlockLastAt,
     oxalBlockInfo(upd)?.done ? 0 : parseInt(upd.oxalBlockStage)||0);
-  const blockZurueck = async(upd) => {
+  const blockZurueck = (upd) => {
     const {stufe, datum} = stufeDavor('oxalBlockAction', colony.oxalBlockStartAt);
     upd.oxalBlockStage = stufe;
     upd.oxalBlockLastAt = stufe ? (datum || colony.oxalBlockStartAt) : '';
     if(!stufe) upd.oxalBlockStartAt = '';
-    await blockErinnerung(upd);
+  };
+  /* Dieser Eintrag traegt eine Stufe und wurde umdatiert (datum) oder die Stufe entfernt (datum leer) */
+  const andereEintraege = (allEntries||[]).filter(e=>e.id!==existing?.id);
+  const demareeNachziehen = (upd, datum) => {
+    if(colony.demareeEndedAt){
+      /* falsches Jahr korrigiert: Der Eintrag startet erst jetzt ein neues Verfahren */
+      if(datum > colony.demareeEndedAt && existing.date < addDays(colony.demareeEndedAt,-60))
+        Object.assign(upd, demareeNeueStufe(colony, false, existing.demareeAction, datum));
+      return;
+    }
+    const neu = stufenNachziehen({stufe:colony.demareeStage, letzte:colony.demareedAt}, andereEintraege, existing, datum, 'demareeAction', 61, false);
+    if(neu){ upd.demareeStage = neu.stufe; upd.demareedAt = neu.letzte; }
+    else if(demareeVonHier){ if(datum) upd.demareedAt = datum; else demareeZurueck(upd); }
+  };
+  const blockNachziehen = async(upd, datum) => {
+    const neu = stufenNachziehen({stufe:colony.oxalBlockStage, start:colony.oxalBlockStartAt, letzte:colony.oxalBlockLastAt},
+      andereEintraege, existing, datum, 'oxalBlockAction', OXAL_BLOCK_DAYS, true);
+    if(neu) Object.assign(upd, {oxalBlockStage:neu.stufe, oxalBlockStartAt:neu.start, oxalBlockLastAt:neu.letzte});
+    else {
+      if(datum && String(existing.oxalBlockAction)==='1' && colony.oxalBlockStartAt===existing.date) upd.oxalBlockStartAt = datum;
+      if(blockVonHier){ if(datum) upd.oxalBlockLastAt = datum; else blockZurueck(upd); }
+    }
+    if(['oxalBlockStage','oxalBlockStartAt','oxalBlockLastAt'].some(f=>upd[f]!==colony[f])) await blockErinnerung(upd);
   };
 
   openModal(existing?'Eintrag bearbeiten':'Neuer Eintrag',`
@@ -3152,16 +3189,12 @@ function entryForm(colonyId, existing, colony, allEntries) {
       const koeniginAbgedruecktBtn=document.getElementById('btn-koenigin-abgedrueckt');
       if(koeniginAbgedruecktBtn?.classList.contains('on')) obs.add('koeniginabgedrueckt');
       else obs.delete('koeniginabgedrueckt');
-      if(varroaAuto){
-        /* erneuter Versuch nach einem Fehler: die Auswahl von eben ersetzen */
-        const vorige = new Set(Object.values(varroaAuto.ids||{}));
-        for(let i=photos.length-1;i>=0;i--) if(vorige.has(photos[i].id)) photos.splice(i,1);
-        photos.push(...await varroaAutoUpload(varroaAuto));
-      }
+      /* nicht in photos: Nach einem Speicherfehler kann noch ein anderes Windelfoto gezaehlt werden */
+      const windelfotos = varroaAuto ? await varroaAutoUpload(varroaAuto) : [];
       /* varroaCount kommt aus dem Formularfeld; varroaAnts mitschicken, sonst
          setzt der Server beides beim Bearbeiten einer Zaehlung auf leer. */
       const entryDate = data.date || todayInput();
-      const payload={...data,date:entryDate,photos,obs:[...obs],obs_extra,demareeAction:demareeActionVal,entryHrNr,oxalBlockAction:oxalBlockActionVal,
+      const payload={...data,date:entryDate,photos:[...photos,...windelfotos],obs:[...obs],obs_extra,demareeAction:demareeActionVal,entryHrNr,oxalBlockAction:oxalBlockActionVal,
         varroaAnts:existing?.varroaAnts||0};
       if(existing) await putEintrag(vorher,payload);
       else await api('POST','./api/entries',{...payload,neueId:neu,colonyId,createdAt:new Date().toISOString()});
@@ -3185,15 +3218,11 @@ function entryForm(colonyId, existing, colony, allEntries) {
         }
         /* Aktion abgewaehlt oder Datum des Eintrags korrigiert: am Volk nachziehen, wenn die
            Stufe dort von DIESEM Eintrag stammt. */
-        if(demareeVonHier && !demareeActionVal){ demareeZurueck(colonyUpdate); needsUpdate = true; }
-        else if(demareeVonHier && dateChanged){ colonyUpdate.demareedAt = entryDate; needsUpdate = true; }
-        if(blockVonHier && !oxalBlockActionVal){ await blockZurueck(colonyUpdate); needsUpdate = true; }
-        else if(oxalBlockActionVal && existing?.oxalBlockAction && dateChanged){
-          if(String(existing.oxalBlockAction)==='1' && colony.oxalBlockStartAt===existing.date){ colonyUpdate.oxalBlockStartAt = entryDate; needsUpdate = true; }
-          if(blockVonHier){
-            colonyUpdate.oxalBlockLastAt = entryDate; needsUpdate = true;
-            await blockErinnerung(colonyUpdate);
-          }
+        if(existing?.demareeAction && (dateChanged || !demareeActionVal)){
+          demareeNachziehen(colonyUpdate, demareeActionVal ? entryDate : ''); needsUpdate = true;
+        }
+        if(existing?.oxalBlockAction && (dateChanged || !oxalBlockActionVal)){
+          await blockNachziehen(colonyUpdate, oxalBlockActionVal ? entryDate : ''); needsUpdate = true;
         }
         /* Datumsfelder am Volk: neu gesetzt -> eintragen; Datum des Eintrags geaendert oder
            Haken entfernt -> nur anpassen, wenn das Volk-Datum noch von DIESEM Eintrag stammt. */
@@ -3221,7 +3250,7 @@ function entryForm(colonyId, existing, colony, allEntries) {
           needsUpdate = true;
         } else if(data.gewicht){
           const nichtAelter = (!colony.currentWeightDate || entryDate >= colony.currentWeightDate)
-            && !spaeterAls(neuesterMit(e=>requeueEntryExtra(e).gewicht), entryDate);
+            && !spaeterAls(neuesterMit(e=>e.date===entryDate && requeueEntryExtra(e).gewicht), entryDate);
           if(!gewichtUnveraendert && nichtAelter){
             colonyUpdate.currentWeight = data.gewicht;
             colonyUpdate.currentWeightDate = entryDate;
@@ -3254,8 +3283,8 @@ function entryForm(colonyId, existing, colony, allEntries) {
           upd.currentWeight=vorher?String(requeueEntryExtra(vorher).gewicht):'';
           upd.currentWeightDate=vorher?vorher.date:'';
         }
-        if(demareeVonHier) demareeZurueck(upd);
-        if(blockVonHier) await blockZurueck(upd);
+        if(existing.demareeAction) demareeNachziehen(upd, '');
+        if(existing.oxalBlockAction) await blockNachziehen(upd, '');
         const hrStand = hrNachEintrag(parseHR(colony), hrAlt, null);
         if(hrStand.geaendert) upd.honigRaeume = JSON.stringify(hrStand.hrs);
         await putColony(colony, upd);
@@ -5787,7 +5816,7 @@ function eintragHatWeiteres(e) {
 function openVarroaEditModal(it) {
   /* Haengt am Eintrag mehr (Block, Demaree, Kaefigung, Gewicht ...), steht sein Datum auch am Volk.
      Datum und Loeschen gehoeren dann in die Stockkarte, die das Volk mit anpasst. */
-  const amVolk = !!(it.oxalBlockAction || it.demareeAction || requeueEntryExtra(it).gewicht
+  const amVolk = !!(it.oxalBlockAction || it.demareeAction || it.entryHrNr || requeueEntryExtra(it).gewicht
     || (it.obs||[]).some(o=>['weiselprobe','kaefigung','koeniginFrei'].includes(o)));
   const vorher = kopie(it);
   openModal(`Zählung bearbeiten – ${it.colonyName}`, `
@@ -6307,10 +6336,12 @@ function applyManualTotalAdjustment(items, total){
     if(last && last.productId===slot.rest.productId && last.productName===slot.rest.productName && last.unitPrice.toFixed(2)===slot.price.toFixed(2) && last.voll===voll) last.qty += 1;
     else grouped.push({...slot.rest, qty:1, unitPrice:slot.price, ...(voll===undefined?{}:{voll})});
   });
-  const note = diff > 0
-    ? `Rabatt: ${fmtEUR(diff)} (${fmtEUR(nominal)} → ${fmtEUR(total)})`
-    : `Aufpreis: ${fmtEUR(-diff)} (${fmtEUR(nominal)} → ${fmtEUR(total)})`;
-  return {items: grouped, note};
+  return {items: grouped, note: anpassungsVermerk(nominal, total)};
+}
+function anpassungsVermerk(nominal, total){
+  const diff = Math.round((nominal-total)*100)/100;
+  if(Math.abs(diff) < 0.005) return '';
+  return `${diff>0?'Rabatt':'Aufpreis'}: ${fmtEUR(Math.abs(diff))} (${fmtEUR(nominal)} → ${fmtEUR(total)})`;
 }
 const VERKAUF_CATEGORIES = ['Box','Familie','Nachbarn','Freunde','Firma'];
 const FS_ZOOM_LEVELS = [1, 0.85, 0.7, 0.55]; // Zoomstufen im Vollbild der Verkäufe-Tabelle
@@ -6837,8 +6868,12 @@ async function renderVerkauf(){
       if(Math.abs(total-s.total)>=0.005 || JSON.stringify(items)!==itemsVorher || Math.abs(total-summe)>=1){
         const adj = applyManualTotalAdjustment(neueItems, total);
         /* Neu verteilt oder Preise von Hand zurueckgesetzt: Der Vermerk der vorigen Verteilung gilt nicht mehr */
-        if(s.items.some(it=>it.voll!==undefined) && (adj.items!==neueItems || !neueItems.some(it=>it.voll!==undefined)))
+        if(s.items.some(it=>it.voll!==undefined)){
+          /* Nur ein Teil zurueckgesetzt: Vermerk fuer den Rest neu */
+          if(adj.items===neueItems && neueItems.some(it=>it.voll!==undefined))
+            adj.note = anpassungsVermerk(neueItems.reduce((a,it)=>a+it.qty*(it.voll ?? it.unitPrice), 0), total);
           notes = notes.split('\n').filter(z=>!/^(Rabatt|Aufpreis): -?\d+,\d\d € \(-?\d+,\d\d € → -?\d+,\d\d €\)$/.test(z.trim())).join('\n');
+        }
         neueItems = adj.items;
         if(adj.note) notes = notes ? `${notes}\n${adj.note}` : adj.note;
       }

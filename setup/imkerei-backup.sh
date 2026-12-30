@@ -114,12 +114,14 @@ PY
     then
         chown --reference="$SRC_DIR/data/app.db" "$schnappschuss/app.db" 2>/dev/null || true
         chmod --reference="$SRC_DIR/data/app.db" "$schnappschuss/app.db"
-        tar_args=(--exclude="$app_name/data/app.db" --exclude="$app_name/data/app.db-*"
+        tar_args=(--exclude="$app_name/data/app.db" --exclude="$app_name/data/app.db-wal"
+                  --exclude="$app_name/data/app.db-shm" --exclude="$app_name/data/app.db-journal"
                   --transform="s,^schnappschuss-db/,$app_name/data/,"
                   "${tar_args[@]}" -C "$schnappschuss" schnappschuss-db/app.db)
         mkdir "$schnappschuss/schnappschuss-db"
         mv "$schnappschuss/app.db" "$schnappschuss/schnappschuss-db/app.db"
     else
+        rm -rf "${schnappschuss:?}"/*   # der halbe Schnappschuss belegt sonst den Platz fuers Archiv
         echo "WARNUNG: Datenbank-Schnappschuss fehlgeschlagen - Datenbank wird direkt eingepackt." >&2
     fi
 fi

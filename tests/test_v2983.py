@@ -148,8 +148,19 @@ def test_backup_mit_unlesbarer_datenbank_sichert_trotzdem(backup):  # noqa: F811
     (backup.ziel.parent / "imkerei" / "data" / "app.db").write_bytes(b"keine Datenbank" * 100)
     erg = backup()
     assert erg.returncode == 0 and "WARNUNG" in erg.stderr
+    assert not [n for n in os.listdir(backup.ziel) if "schnappschuss" in n]
     with tarfile.open(backup.ziel / _archive(backup.ziel)[0]) as tar:
         assert "imkerei/data/app.db" in tar.getnames()
+
+
+def test_portal_update_bringt_alle_eingerichteten_skripte_mit():
+    """Was install.sh nach /opt/backup-scripts kopiert, muss auch ein normales Portal-Update ersetzen."""
+    text = open(os.path.join(SETUP, "install.sh"), encoding="utf-8").read()
+    portal = json.loads(re.search(r"apps\.d/imkerei\.json << JSONEOF\n(.*?)\nJSONEOF", text, re.S).group(1))
+    quellen = {e["src"] for e in portal["update"]["file_map"]}
+    kopiert = set(re.findall(r'cp "\$SCRIPT_DIR/([^"]+)" /opt/backup-scripts/', text))
+    assert len(kopiert) == 3 and {"setup/" + k for k in kopiert} <= quellen
+    assert all(os.path.exists(os.path.join(os.path.dirname(SETUP), q)) for q in quellen)
 
 
 def _modul(name):
@@ -232,6 +243,41 @@ def test_nachgetragene_stufe_ueberschreibt_kein_neueres_datum():
     assert f(2, "2026-12-30", {"oxalBlockStage": "1"})["oxalBlockStartAt"] == "2026-12-30"
 
 
+NACH = ["addDays", "stufenStand", "stufenNachziehen"]
+
+
+@braucht_node
+def test_nachgetragene_stufe_laesst_sich_korrigieren_und_loeschen():
+    def f(stand, andere, eintrag, datum, tage=22, ab_start="true"):
+        felder = ("id", "date", "s")
+        e = [dict(zip(felder, x)) for x in [*andere, eintrag]]
+        return _js(NACH, f"const e={json.dumps(e)}; return stufenNachziehen({json.dumps(stand)}, e.slice(0,-1), e.at(-1), '{datum}', 's', {tage}, {ab_start})")
+    s1, nachtrag = ("a", "2026-12-26", "1"), ("b", "2026-12-22", "2")
+    stand = {"stufe": "2", "start": "2026-12-22", "letzte": "2026-12-26"}
+    assert f(stand, [s1], nachtrag, "") == {"stufe": "1", "start": "2026-12-26", "letzte": "2026-12-26"}
+    assert f(stand, [s1], nachtrag, "2026-12-30") == {"stufe": "2", "start": "2026-12-26", "letzte": "2026-12-30"}
+    # falsches Jahr: am Volk nie angekommen, nach der Korrektur schon
+    stand1 = {"stufe": "1", "start": "2026-12-26", "letzte": "2026-12-26"}
+    assert f(stand1, [s1], ("b", "2025-12-30", "2"), "2026-12-30") == {"stufe": "2", "start": "2026-12-26", "letzte": "2026-12-30"}
+    assert f(stand1, [s1], ("b", "2025-12-30", "2"), "") == stand1
+    # neuer Block faelschlich vor den abgeschlossenen datiert
+    assert f(stand1, [s1], ("b", "2025-01-20", "1"), "2027-01-20") == {"stufe": "1", "start": "2027-01-20", "letzte": "2027-01-20"}
+    # Beginn von Hand am Volk gesetzt: bleibt
+    assert f({**stand, "start": "2026-12-20"}, [s1], nachtrag, "2026-12-30")["start"] == "2026-12-20"
+    # nichts uebrig, Vorjahr oder von Hand gesetzte Stufe: hier nicht zustaendig
+    assert f(stand1, [], s1, "") is None and f(stand1, [("x", "2025-12-01", "3")], s1, "") is None
+    assert f({**stand, "stufe": "4"}, [s1], nachtrag, "") is None
+    # Demaree: Frist zaehlt ab der letzten Stufe
+    d = [("a", "2026-05-01", "1"), ("b", "2026-06-20", "2")]
+    assert f({"stufe": "3", "letzte": "2026-07-20"}, d, ("c", "2026-07-20", "3"), "", 61, "false")["stufe"] == "2"
+
+
+@braucht_node
+def test_vermerk_nach_teilweise_zurueckgesetztem_rabatt():
+    assert _js(["anpassungsVermerk"], "globalThis.fmtEUR=x=>x.toFixed(2); return [anpassungsVermerk(20,15), anpassungsVermerk(10,12), anpassungsVermerk(5,5)]") \
+        == ["Rabatt: 5.00 (20.00 → 15.00)", "Aufpreis: 2.00 (10.00 → 12.00)", ""]
+
+
 @braucht_node
 def test_demaree_stufe_nachtragen():
     f = lambda c, l, s, d: _js(STUFEN, f"return demareeNeueStufe({json.dumps(c)},{l},{s},'{d}')")  # noqa: E731,E741
@@ -270,13 +316,15 @@ def test_honigraum_folgt_dem_eintrag():
 
 @braucht_node
 def test_suche_feld_und_wert():
-    blobs = ["Art: Durchsicht · Futter: 3 – Mittel · Volksstärke: 5 – stark", "Volksstärke: 3 – mittel · Futter: 4 – Gut",
-             "Notizen: Achtung: Wespen am Flugloch · Volk: 3"]
+    blobs = [["Art: Durchsicht", "Futter: 3 – Mittel", "Volksstärke: 5 – stark"], ["Volksstärke: 3 – mittel", "Futter: 4 – Gut"],
+             ["Notizen: Achtung: Drohnen · Wespen am Flugloch", "Volk: 3"]]
     f = lambda q: _js(["sucheTrifft"], f"return {json.dumps(blobs)}.map(b=>sucheTrifft(b,{json.dumps(q)}))")  # noqa: E731
     assert f("Futter: Mittel") == [True, False, False]
     assert f("Futter:mittel") == [True, False, False]
     assert f("durchsicht Futter: Mittel Volksstärke: stark") == [True, False, False]
+    assert f("Futter: Mittel durchsicht") == [True, False, False]            # freies Wort dahinter
     assert f("mittel") == [True, True, False] and f("achtung: wespen") == [False, False, True]
+    assert f("Notizen: wespen") == [False, False, True] and f("Volk: 3 Drohnen") == [False, False, True]
     assert f("Futter:") == [True, True, False]
 
 

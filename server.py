@@ -1585,6 +1585,8 @@ class Handler(BaseHTTPRequestHandler):
                 pid=m.group(1)
                 if not ID_RE.match(pid): return self._err(400,"Bad id")
                 fp=os.path.join(PHOTO_DIR,pid+".jpg")
+                # erst nach dem Aufraeumen gespeicherter Eintrag: der naechste Lauf holt das Foto zurueck
+                if not os.path.isfile(fp): fp=os.path.join(FOTO_VERWAIST_DIR,pid+".jpg")
                 if not os.path.isfile(fp): return self._err(404,"Not found")
                 with open(fp,"rb") as f: return self._bytes(f.read(),"image/jpeg",cache=True)
             m=re.match(r"^/api/colonies/([^/]+)$",path)
