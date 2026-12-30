@@ -7316,12 +7316,35 @@ async function renderArchive() {
   });
 }
 
+/* Aktive Völker (alle Standorte) mit demselben Namen, Groß-/Kleinschreibung und Leerzeichen egal */
+function gleichnamigeVoelker(voelker, name) {
+  const norm = (s) => String(s||'').trim().replace(/\s+/g,' ').toLowerCase();
+  return norm(name) ? voelker.filter(c => norm(c.name) === norm(name)) : [];
+}
+
 async function restoreColony(colonyId) {
-  const apiaries=await formularDaten(()=>apiGet('./api/apiaries'));
-  if(!apiaries) return;
+  const geladen=await formularDaten(()=>Promise.all([apiGet('./api/apiaries'), ladeAlleVoelker(), apiGet('./api/archive')]));
+  if(!geladen) return;
+  const [apiaries,aktive,archiv]=geladen;
   if(apiaries.length===0){alert('Bitte zuerst einen Standort anlegen.');return;}
-  openModal('Wiederherstellen',`<p class="muted">An welchen Standort?</p>${selectField('Standort','apiaryId',apiaries[0].id,apiaries.map((a)=>[a.id,a.name]))}`,
-    async(data,close)=>{ await api('POST','./api/colonies/'+colonyId+'/restore',{apiaryId:data.apiaryId}); close(); if(nav.view==='archive') renderArchive(); },null);
+  const name=(archiv.find((c)=>c.id===colonyId)?.name||'').replace(/^Archiv-/,'');
+  const back=openModal('Wiederherstellen',`${field('Name','name',name,true)}
+    <div class="hr-doppelt" id="name-doppelt" role="status" hidden></div>
+    <p class="muted">An welchen Standort?</p>${selectField('Standort','apiaryId',apiaries[0].id,apiaries.map((a)=>[a.id,a.name]))}`,
+    async(data,close)=>{
+      if(!data.name.trim()) return alert('Bitte einen Namen eingeben.');
+      await api('POST','./api/colonies/'+colonyId+'/restore',{apiaryId:data.apiaryId,name:data.name.trim()});
+      close(); if(nav.view==='archive') renderArchive();
+    },null);
+  const eingabe=back.querySelector('input[name="name"]'), box=back.querySelector('#name-doppelt');
+  const pruefen=()=>{
+    const treffer=gleichnamigeVoelker(aktive,eingabe.value);
+    box.hidden=!treffer.length;
+    box.innerHTML=treffer.length?`⚠ „${esc(eingabe.value.trim())}“ gibt es schon:<ul>${treffer.map((c)=>
+      `<li>${esc(c._apiaryName||'ohne Standort')}</li>`).join('')}</ul>Am besten hier gleich umbenennen, z. B. in „${esc(eingabe.value.trim())} alt“.`:'';
+    back.querySelector('#m-save').textContent=treffer.length?'Trotzdem wiederherstellen':'Wiederherstellen';
+  };
+  eingabe.oninput=pruefen; pruefen();
 }
 
 /* ---------- Einstellungen ---------- */

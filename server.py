@@ -1688,12 +1688,14 @@ class Handler(BaseHTTPRequestHandler):
                     con.execute("UPDATE colonies SET archived=1,archivedAt=?,name=? WHERE id=?",(now_iso(),name,cid))
                     block_erinnerungen_bereinigen(con,cid)
                 else:
-                    target=(self._rjson() or {}).get("apiaryId")
+                    body=self._rjson() or {}
+                    target=body.get("apiaryId")
                     row=con.execute("SELECT name FROM colonies WHERE id=?",(cid,)).fetchone()
                     if not row: return self._err(404,NICHT_GEFUNDEN)
                     fehlt=target and self._bezug_fehlt(con,"colonies",{"apiaryId":target})
                     if fehlt: return self._err(404,fehlt)
-                    name=(row["name"] or "").removeprefix("Archiv-") or row["name"]
+                    # Name aus dem Fenster (gleicher Name schon vergeben), sonst der alte
+                    name=str(body.get("name") or "").strip() or (row["name"] or "").removeprefix("Archiv-") or row["name"]
                     con.execute("UPDATE colonies SET archived=0,archivedAt=NULL,name=? WHERE id=?",(name,cid))
                     if target: con.execute("UPDATE colonies SET apiaryId=? WHERE id=?",(target,cid))
                 con.commit(); return self._json({"ok":True})
