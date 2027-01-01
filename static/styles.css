@@ -1082,3 +1082,6 @@ body.has-bottom-nav #app{padding-bottom:calc(5.5rem + var(--safe-bottom))}
 .beu-voelker tbody tr{cursor:pointer}
 .beu-voelker tbody th small{max-width:9rem; margin-left:0}
 .beu-ort{margin-top:.9rem}
+/* Waagen-Menue (v3.0.03) */
+.wa-menue{gap:.5rem}
+.wa-zeit{gap:.4rem; margin:.5rem 0 0}

@@ -1244,6 +1244,30 @@ def zeitraeume_abgleichen(con):
         zeile_einfuegen(con, "scale_periods", {**neu, "id": new_id(), "fromTs": jetzt, "toTs": 0, "createdAt": now_iso()})
 
 
+def zeitraum_loeschen(con, pid):
+    """Zuordnung Waage-Volk ganz streichen, als haette es sie nie gegeben. Die Messwerte bleiben bei der Waage."""
+    p = con.execute("SELECT * FROM scale_periods WHERE id=?", (pid,)).fetchone()
+    if not p: return False
+    if not p["toTs"]: con.execute("UPDATE colonies SET scaleId='' WHERE id=? AND scaleId=?", (p["colonyId"], p["scaleId"]))
+    con.execute("DELETE FROM scale_periods WHERE id=?", (pid,))
+    eingriffe_aufraeumen(con); return True
+
+
+def waage_loeschen(con, sid):
+    """Waage mit allen Messwerten und Zuordnungen endgueltig loeschen. Das normale Loeschen hebt sie im Archiv auf."""
+    if not con.execute("SELECT 1 FROM scales WHERE id=?", (sid,)).fetchone(): return False
+    con.execute("UPDATE colonies SET scaleId='' WHERE scaleId=?", (sid,))
+    for t in ("scale_readings", "scale_periods"): con.execute(f"DELETE FROM {t} WHERE scaleId=?", (sid,))
+    con.execute("DELETE FROM scales WHERE id=?", (sid,))
+    _waagen_status.pop(sid, None)
+    eingriffe_aufraeumen(con); return True
+
+
+def eingriffe_aufraeumen(con):
+    """Gemerkte Eingriffe geloeschter Voelker braucht es nur, solange ein Zeitraum auf sie zeigt."""
+    con.execute("DELETE FROM scale_events WHERE colonyId NOT IN (SELECT colonyId FROM scale_periods)")
+
+
 def eingriff_text(e):
     """Kurzfassung eines Stockkarten-Eintrags fuer die Gewichtskurve."""
     try: extra = json.loads(e["obs_extra"] or "{}")
@@ -2500,6 +2524,8 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             neu=waagen_abrufen(m.group(1))
             return self._json({"neu":neu,"fehler":_waagen_status.get(m.group(1),{}).get("fehler","")})
+        m=re.match(r"^/api/waagen/([^/]+)/zuordnen$",path)
+        if m: return self._waage_zuordnen(m.group(1), self._rjson())
         m=re.match(r"^/api/waagen_zeitraum/([^/]+)$",path)
         if m: return self._zeitraum_aendern(m.group(1), self._rjson())
         if path=="/api/abfueller_schluessel":
@@ -2654,6 +2680,25 @@ class Handler(BaseHTTPRequestHandler):
 
             if path=="/api/restore": return self.api_restore(con, body)
             self._err(404,"Not found")
+        finally: con.close()
+
+    def _waage_zuordnen(self, sid, body):
+        """Volk auf diese Waage stellen (seit v3.0.03). wechselVon: die Waage, auf der es laut App bisher
+        steht; stimmt das nicht mehr, wird nichts geaendert. allein: die anderen Voelker kommen herunter."""
+        con=db()
+        try:
+            cid=str(body.get("colonyId") or "")
+            if not con.execute("SELECT 1 FROM scales WHERE id=? AND COALESCE(deletedAt,'')=''",(sid,)).fetchone():
+                return self._err(404,"Diese Waage gibt es nicht (mehr)")
+            c=con.execute("SELECT c.name,s.id AS alt,s.name AS altName FROM colonies c LEFT JOIN scales s ON s.id=c.scaleId "
+                          "AND COALESCE(s.deletedAt,'')='' WHERE c.id=? AND COALESCE(c.archived,0)=0",(cid,)).fetchone()
+            if not c: return self._err(404,"Dieses Volk gibt es nicht (mehr)")
+            if c["alt"] and c["alt"] not in (sid,body.get("wechselVon")):
+                return self._err(409,f"{c['name']} steht schon auf der Waage „{c['altName']}“")
+            if body.get("allein"):
+                con.execute("UPDATE colonies SET scaleId='' WHERE scaleId=? AND id<>? AND COALESCE(archived,0)=0",(sid,cid))
+            con.execute("UPDATE colonies SET scaleId=? WHERE id=?",(sid,cid))
+            zeitraeume_abgleichen(con); con.commit(); return self._json({"ok":True})
         finally: con.close()
 
     def _zeitraum_aendern(self, pid, body):
@@ -2816,6 +2861,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok":True})
         con=db()
         try:
+            m=re.match(r"^/api/(waagen_zeitraum|waagen_komplett)/([^/]+)$",path)
+            if m:
+                if not (waage_loeschen if m.group(1)=="waagen_komplett" else zeitraum_loeschen)(con,m.group(2)):
+                    return self._err(404,NICHT_GEFUNDEN)
+                con.commit(); return self._json({"ok":True})
             m=re.match(r"^/api/(apiaries|colonies|entries|scales|trachten|reminders|honey_harvests|sirup_calc|honey_stir_batches|honey_stir_entries|honey_products|honey_sales|honey_costs|honey_lots|honey_fillings|hive_parts|hive_setups)/([^/]+)$",path)
             if not m: return self._err(404,"Not found")
             kind,rid=m.group(1),m.group(2)

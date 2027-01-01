@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v3.0.02';
+const APP_VERSION = 'v3.0.03';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -7390,6 +7390,67 @@ async function waageUmhaengen(scaleId, eigeneId, scales) {
   for(const c of andere) await putColony(c, {...c, scaleId:''});
 }
 
+/* Volk von der Waagen-Seite aus zuordnen. Achtung, wenn es schon auf einer anderen steht oder hier schon eins steht */
+async function volkZuweisen(w, drauf, after) {
+  const daten = await formularDaten(()=>Promise.all([apiGet('./api/colonies?alle=1'), apiGet('./api/scales')]));
+  if(!daten) return;
+  const [alle, waagen] = daten;
+  const voelker = alle.filter(c=>c.scaleId!==w.id).sort((a,b)=>a.name.localeCompare(b.name,'de',{numeric:true}));
+  if(!voelker.length) return alert('Es gibt kein weiteres Volk.');
+  const andere = (c) => c && waagen.find(s=>s.id===c.scaleId);
+  const namen = drauf.map(z=>z.colonyName).join(' und ');
+  const back = openModal('Volk auf '+w.name, `
+    <label class="lbl">Volk</label><select class="inp" name="colonyId"><option value="">— bitte wählen —</option>
+      ${[...new Set(voelker.map(c=>c.apiaryName||''))].sort((a,b)=>a.localeCompare(b,'de')).map(ort=>`<optgroup label="${esc(ort||'Ohne Standort')}">${voelker.filter(c=>(c.apiaryName||'')===ort).map(c=>`<option value="${esc(c.id)}">${esc(c.name)}${andere(c)?` (steht auf ${esc(andere(c).name)})`:''}</option>`).join('')}</optgroup>`).join('')}</select>
+    <div class="wa-fehler" id="wa-wechsel" role="status"></div>
+    ${drauf.length ? selectField(`Zurzeit steht hier ${namen}`,'allein','1',[['1',`${namen} von der Waage nehmen`],['','Bleibt, sie stehen zusammen auf der Waage']]) : ''}`,
+    async(data, close)=>{
+      const c = voelker.find(c=>c.id===data.colonyId), alt = andere(c);
+      if(!c) return alert('Bitte ein Volk auswählen.');
+      if(alt && !confirm(`${c.name} steht auf „${alt.name}“.\n\nAuf „${w.name}“ umstellen? „${alt.name}“ ist dann für dieses Volk beendet.`)) return;
+      await api('POST', `./api/waagen/${w.id}/zuordnen`, {colonyId:c.id, wechselVon:alt?.id||'', allein:!!data.allein});
+      close(); showToast(`⚖️ ${c.name} steht jetzt auf ${w.name}`); after();
+    });
+  const wahl = back.querySelector('[name=colonyId]');
+  wahl.onchange = () => {
+    const c = voelker.find(c=>c.id===wahl.value), alt = andere(c);
+    back.querySelector('#wa-wechsel').textContent = alt ? `⚠ ${c.name} steht schon auf „${alt.name}“. Beim Speichern wechselt es hierher, seine bisherigen Werte behält es.` : '';
+  };
+}
+async function volkAbnehmen(zeitraeume, after) {
+  const namen = zeitraeume.map(z=>z.colonyName).join(' und ');
+  if(!confirm(`${namen} von „${zeitraeume[0].scaleName}“ nehmen?\n\nDie bisherigen Werte und Auswertungen bleiben.`)) return;
+  try { await api('POST','./api/colonies/bulk-update',{ids:zeitraeume.map(z=>z.colonyId), fields:{scaleId:''}}); after(); }
+  catch(e) { alert('Fehler: '+e.message); }
+}
+async function zuordnungLoeschen(z, after) {
+  if(!confirm(`Zuordnung ${z.colonyName} – ${z.scaleName} löschen?\n\nDie Messwerte aus dieser Zeit zählen dann nicht mehr für ${z.colonyName}, bleiben aber bei der Waage.${z.toTs?'':' Steht das Volk nur nicht mehr darauf, nimm stattdessen „von der Waage nehmen“.'}`)) return;
+  try { await api('DELETE','./api/waagen_zeitraum/'+z.id); after(); }
+  catch(e) { alert('Fehler: '+e.message); }
+}
+/* Ohne Messwerte gleich ganz weg, sonst die Wahl: Archiv behalten oder alles loeschen */
+async function waageLoeschen(w, anzahl, after) {
+  const n = anzahl.toLocaleString('de-DE')+(anzahl===1?' Messwert':' Messwerte');
+  const ganz = async() => { await api('DELETE','./api/waagen_komplett/'+w.id); showToast(`${w.name} gelöscht`); after(); };
+  if(!anzahl) {
+    if(!confirm(`Waage „${w.name}“ löschen?${w.zeitraeume.length?`\n\nAuch die Zuordnung zu ${[...new Set(w.zeitraeume.map(z=>z.colonyName))].join(' und ')} verschwindet.`:''}`)) return;
+    try { await ganz(); } catch(e) { alert('Fehler: '+e.message); }
+    return;
+  }
+  const back = openModal('Waage löschen', `
+    <p>Zu „${esc(w.name)}“ gibt es <strong>${n}</strong>.</p>
+    ${w.deletedAt ? '' : '<label class="check-item"><input type="radio" name="art" value="archiv" checked><span>Waage entfernen, Messwerte behalten</span></label>'}
+    <label class="check-item"><input type="radio" name="art" value="ganz" ${w.deletedAt?'checked':''}><span>Komplett löschen, auch alle Messwerte</span></label>
+    <p class="muted small">Ohne die Messwerte fehlen Zuwachs, Tracht und Kurven der Völker aus dieser Zeit.</p>`,
+    async(_, close)=>{
+      if(back.querySelector('[name=art]:checked').value==='ganz') {
+        if(!confirm(`„${w.name}“ und ${n} endgültig löschen? Das lässt sich nicht rückgängig machen.`)) return;
+        close(); await ganz();
+      } else { await api('DELETE','./api/scales/'+w.id); close(); showToast(`${w.name} entfernt`); after(); }
+    });
+  const knopf = back.querySelector('#m-save'); knopf.textContent = 'Löschen'; knopf.className = 'btn btn-danger';
+}
+
 /* ---------- Uebersicht: Voelker auf Waagen, darunter die Geraete ---------- */
 let waagenTage = 14;
 const EINGRIFF_HINWEIS = '* Ernte, Honigraum, Futter oder ein anderer Sprung ist herausgerechnet.';
@@ -7431,7 +7492,8 @@ async function renderWaagen() {
   const tabelle = () => {
     const tage = Array.from({length:waagenTage}, (_,i)=>{ const d=new Date(); d.setDate(d.getDate()-i); return isoTag(d); });
     const mit = voelker.filter(v=>v.scaleId ? v.gewicht : v.tage.some(t=>t.tag>=tage[tage.length-1]));
-    if(!mit.length) return '';
+    if(!mit.length) return !waagen.length ? '' : `<h2 class="section-h">Täglicher Zuwachs (kg)</h2>
+      <p class="muted">Noch keine Tabelle: ${drauf.length ? 'Die Waagen mit Volk haben noch kein Gewicht gemeldet.' : 'Kein Volk steht auf einer Waage.'} Waage unten antippen, dann „+ Volk zuweisen“.</p>`;
     const wert = mit.map(v=>new Map(v.tage.map(t=>[t.tag, t])));
     const zahl = (t) => t ? t.diff : null;
     const zelle = (v) => `<td class="num${v!=null&&v<=-0.5?' wa-minus':''}">${kgDiff(v)}</td>`;
@@ -7466,7 +7528,6 @@ async function renderWaagen() {
     ${aktiv.some(w=>w.url)?'<div class="toolbar"><button class="btn btn-ghost" id="wa-abrufen">↻ Jetzt abrufen</button></div>':''}
     ${tabelle()}
     ${liste('Völker auf Waagen', drauf.map(volkKarte))}
-    ${aktiv.length && !drauf.length ? '<p class="muted">Noch kein Volk steht auf einer Waage. Die Waage wählst du beim Volk unter „Bearbeiten“ aus.</p>' : ''}
     ${liste('Früher auf einer Waage', ehemals.map(volkKarte))}
     ${vergleichHTML()}
     ${liste('Waagen', aktiv.map(waageKarte)) || emptyState('Noch keine Waagen','Trage deine erste beelogger-Waage ein.')}
@@ -7543,13 +7604,20 @@ async function renderWaage() {
   const jahre = [];
   if(d.messwerte.anzahl) for(let j=new Date(d.messwerte.bis*1000).getFullYear(); j>=new Date(d.messwerte.von*1000).getFullYear(); j--) jahre.push(j);
   const letztes = d.tage[d.tage.length-1];
+  const drauf = d.zeitraeume.filter(z=>!z.toTs);   // laufende Zuordnungen
 
   app.innerHTML = `
     <div class="card wa-kopf"><div class="card-main">
       <div class="card-title">${esc(volk ? [w.apiaryName, w.scaleName ? '⚖️ '+w.scaleName : 'zurzeit ohne Waage'].filter(Boolean).join(' · ') : waageVolkText(w) || (w.deletedAt?'Entfernte Waage':'Keinem Volk zugeordnet'))}</div>
       <div class="muted small">${w.letzter?'zuletzt '+tsText(w.letzter.ts)+(w.letzter.weight==null?' · Waage leer':''):'Noch keine Messwerte'}</div>
       ${waageHinweise(w)}
-    </div>${volk||w.deletedAt?'':'<button class="btn btn-ghost btn-sm" id="wa-bearbeiten">Bearbeiten</button>'}</div>
+    </div></div>
+    <div class="toolbar wa-menue">
+      ${volk||w.deletedAt?'':'<button class="btn btn-primary btn-sm" id="wa-zuweisen">+ Volk zuweisen</button>'}
+      ${drauf.length?`<button class="btn btn-ghost btn-sm" id="wa-abnehmen">${drauf.length>1?'Alle Völker':'Volk'} von der Waage nehmen</button>`:''}
+      ${volk||w.deletedAt?'':'<button class="btn btn-ghost btn-sm" id="wa-bearbeiten">Bearbeiten</button>'}
+      ${volk?'':'<button class="btn btn-danger btn-sm" id="wa-loeschen">Waage löschen</button>'}
+    </div>
     <div class="wa-arten" role="group" aria-label="Zeitraum">${WAAGE_ARTEN.map(([k,t])=>`<button class="btn btn-sm ${k===art?'btn-primary':'btn-ghost'}" data-art="${k}" aria-pressed="${k===art}">${t}</button>`).join('')}</div>
     <div class="wa-blaettern">
       <button class="btn btn-ghost btn-sm" id="wa-zurueck" aria-label="Früher">‹</button>
@@ -7574,9 +7642,11 @@ async function renderWaage() {
     ${d.zeitraeume.length ? `<ul class="card-list">${d.zeitraeume.map(z=>`<li class="card"><div class="card-main">
         <div class="card-title">${esc(volk ? z.scaleName : z.colonyName)}</div>
         <div class="card-sub card-sub-wrap">${esc(z.apiaryName||'–')}${z.queenYear?` · Kö ${esc(z.queenYear)}${z.queenNr?' Nr. '+esc(z.queenNr):''}`:''}</div>
-        <div class="muted small">${tsText(z.fromTs)} – ${z.toTs?tsText(z.toTs):'heute'}</div></div>
-        <button class="btn btn-ghost btn-sm" data-zeitraum="${esc(z.id)}">Ändern</button></li>`).join('')}</ul>`
-      : '<p class="muted small">Noch keins. Die Waage wählst du beim Volk unter „Bearbeiten“ aus.</p>'}
+        <div class="muted small">${tsText(z.fromTs)} – ${z.toTs?tsText(z.toTs):'heute'}</div>
+        <div class="toolbar wa-zeit"><button class="btn btn-ghost btn-sm" data-zeitraum="${esc(z.id)}">Zeitraum ändern</button>
+          ${!z.toTs&&drauf.length>1?`<button class="btn btn-ghost btn-sm" data-abnehmen="${esc(z.id)}">Von der Waage nehmen</button>`:''}
+          <button class="btn btn-ghost btn-sm" data-weg="${esc(z.id)}">Löschen</button></div></div></li>`).join('')}</ul>`
+      : '<p class="muted small">Noch keins. Mit „+ Volk zuweisen“ oben stellst du eins darauf.</p>'}
     ${jahre.length?`<h2 class="section-h">Archiv</h2>
       <p class="muted small">${d.messwerte.anzahl.toLocaleString('de-DE')} Messwerte seit ${tsText(d.messwerte.von)}. Export mit Volk, Standort und Waage für LibreOffice/Excel:</p>
       <div class="toolbar">${jahre.map(j=>`<a class="btn btn-ghost btn-sm" href="${pfad}/${esc(w.id)}/export.csv?jahr=${j}" download>⬇ ${j} (.csv)</a>`).join('')}</div>`:''}
@@ -7607,6 +7677,13 @@ async function renderWaage() {
   app.querySelectorAll('[data-stockkarte]').forEach(b=>b.onclick=()=>go('colony', {colonyId:w.id, apiaryId:w.apiaryId, from:'waage', fromParams:{volkId:w.id, waageId:undefined, waageArt:art, waageVersatz:versatz, from:nav.from, fromParams:nav.fromParams, restoreScrollY:window.scrollY}}));
   const bearb = $('#wa-bearbeiten');
   if(bearb) bearb.onclick = () => scaleForm(w, ()=>{ if(nav.view==='waage') renderWaage(); });
+  const neu = () => { if(nav.view==='waage') renderWaage(); };
+  const zu = $('#wa-zuweisen'), ab = $('#wa-abnehmen'), weg = $('#wa-loeschen');
+  if(zu) zu.onclick = () => volkZuweisen(w, drauf, neu);
+  if(ab) ab.onclick = () => volkAbnehmen(drauf, neu);
+  if(weg) weg.onclick = () => waageLoeschen(w, d.messwerte.anzahl, ()=>{ if(nav.view==='waage') backBtn.click(); });
+  app.querySelectorAll('[data-abnehmen]').forEach(b=>b.onclick=()=>volkAbnehmen(drauf.filter(z=>z.id===b.dataset.abnehmen), neu));
+  app.querySelectorAll('[data-weg]').forEach(b=>b.onclick=()=>zuordnungLoeschen(d.zeitraeume.find(z=>z.id===b.dataset.weg), neu));
   app.querySelectorAll('[data-zeitraum]').forEach(b=>b.onclick=()=>zeitraumForm(d.zeitraeume.find(z=>z.id===b.dataset.zeitraum)));
 }
 
@@ -8831,8 +8908,7 @@ function scaleForm(existing, after) {
     ${field('Name','name',existing?.name,true)}${selectField('Typ','typ',typ,WAAGEN_TYPEN.map(([v,t])=>[v,t]))}${field('Adresse','url',existing?.url)}
     <p class="muted small">${WAAGEN_TYPEN.find(([v])=>v===typ)?.[2]||''} Welches Volk darauf steht, legst du beim Volk fest.</p>${textareaField('Notizen','notes',existing?.notes)}`,
     async(data,close,neu)=>{ if(!data.name.trim()) return alert('Bitte einen Namen eingeben.'); if(existing) await api('PUT','./api/scales/'+existing.id,data); else await api('POST','./api/scales',{...data, neueId:neu}); close(); if(after) after();
-      if(data.url.trim() && data.url!==existing?.url) waageAbrufen(existing?.id||neu); },
-    existing?async(close)=>{ if(!confirm('Waage löschen? Schon abgerufene Messwerte bleiben im Archiv.')) return; await api('DELETE','./api/scales/'+existing.id); close(); if(after) after(); }:null);
+      if(data.url.trim() && data.url!==existing?.url) waageAbrufen(existing?.id||neu); });
 }
 
 /* ============================================================
