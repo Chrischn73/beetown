@@ -523,8 +523,17 @@ SCHEMA = {
         Sp("honigRaeume", std="[]"), Sp("umlarvDate"), Sp("weiselprobeDate"), Sp("kaefigungDate"),
         Sp("koeniginFreiDate"), Sp("currentWeight"), Sp("currentWeightDate"), Sp("zielGewicht"),
         Sp("oxalBlockStage"), Sp("oxalBlockStartAt"), Sp("oxalBlockLastAt"),
-        Sp("leerGewicht"),  # Beute samt Waben und Bienen ohne Futter, fuer die Reichweite (seit v2.9.90)
+        Sp("leerGewicht"),  # von Hand: Beute samt Waben und Bienen ohne Futter, geht vor dem Setup (seit v2.9.90)
+        Sp("setupId"),      # Standardsetup aus hive_setups (seit v3.0.01)
+        Sp("beuteTeile"),   # nur bei Abweichung vom Setup: JSON-Text [{"teilId","anzahl"}]
+        Sp("gewichtKorrekturen"),  # JSON-Text [{"kg","grund","datum"}], zaehlt zum Leergewicht
     ],
+    # Gewichte der Beutenteile und daraus zusammengestellte Standardbeuten (seit v3.0.01).
+    # kg leer = noch nicht gewogen; dann gibt es kein Leergewicht statt eines falschen
+    "hive_parts": [Sp("id"), Sp("gruppe"), Sp("name"), Sp("kg"), _int("sortOrder"), Sp("createdAt")],
+    "hive_setups": [Sp("id"), Sp("name"), Sp("teile", std="[]"),
+                    Sp("hrTeile", std="[]"),  # je Honigraum des Volks einmal dazu
+                    Sp("createdAt")],
     "entries": [
         Sp("id"), Sp("colonyId"), Sp("date"), Sp("type"), Sp("notes"),
         Sp("photoIds", alt=True),  # vor "photos"; init_db() und entry_photos() werten sie noch aus
@@ -606,7 +615,7 @@ PUT_OHNE_STANDARD = {"createdAt"}
 # Aenderungen hier koennen bedeuten, dass eine Waage jetzt unter einem anderen Volk steht
 WAAGEN_BEZUG = {"colonies", "apiaries", "scales"}
 # Tabellen, bei denen PUT nur mitgeschickte Felder aendert (sonst: fehlend = Standardwert)
-PUT_TEILWEISE = {"colonies", "entries", "honey_stir_entries", "honey_lots", "honey_fillings"}
+PUT_TEILWEISE = {"hive_parts", "hive_setups", "colonies", "entries", "honey_stir_entries", "honey_lots", "honey_fillings"}
 # Tabellen ohne PUT-Endpunkt
 PUT_GESPERRT = {"sirup_calc"}
 # Neuanlage nur, wenn es den Datensatz gibt, zu dem sie gehoert - sonst meldet die App
@@ -618,7 +627,7 @@ NICHT_GEFUNDEN = "Nicht gespeichert: Der Datensatz existiert nicht mehr (inzwisc
 # Bei diesen Tabellen setzt der Server createdAt bei der Neuanlage selbst
 POST_CREATED_JETZT = {"scales", "trachten", "honey_harvests", "honey_stir_batches",
                       "honey_stir_entries", "honey_products", "honey_sales", "honey_costs",
-                      "honey_lots", "honey_fillings"}
+                      "honey_lots", "honey_fillings", "hive_parts", "hive_setups"}
 
 
 # ---------------------------------------------------------------------------
@@ -851,6 +860,7 @@ def init_db():
     if "trachten" not in vorhanden:
         for name in ("Frühtracht","Sommertracht","Rapshonig"):
             con.execute("INSERT INTO trachten(id,name,createdAt) VALUES(?,?,?)", (new_id(), name, now_iso()))
+    if "hive_parts" not in vorhanden: beuten_anlegen(con)
     if column_exists(con,"entries","photoIds"):
         for r in con.execute("SELECT id, photoIds FROM entries WHERE photos IS NULL").fetchall():
             try: ids = json.loads(r["photoIds"] or "[]")
@@ -1524,6 +1534,151 @@ def auswertung_jahr(con, zeitraeume, jahr):
             "monate": [{"monat": m, "kg": round(sum(w), 1), "tage": len(w)} for m, w in sorted(monate.items())]}
 
 
+# ---------------------------------------------------------------------------
+# Beutengewichte: Teile, Standardsetups und das Leergewicht je Volk (seit v3.0.01)
+# ---------------------------------------------------------------------------
+BEUTE_MAX_KG, BEUTE_MAX_ANZAHL = 200, 99
+
+def beuten_anlegen(con):
+    """Teileliste nach Christians Vorgabe, ohne Gewichte: die traegt jeder nach dem Wiegen selbst ein."""
+    ids = {}
+    teile = [(f"{g}er Dadant", n) for g in (12, 10) for n in ("Boden", "Brutraum", "Honigraum", "Deckel")]
+    teile += [("10er / 12er Dadant", n) for n in ("Innendeckel", "Varroaschieber", "Varroaschieber Anflugbrett")]
+    teile += [("Rähmchen", f"{raum} Rähmchen {art}") for raum in ("BR", "HR") for art in ("mit MW", "ausgebaut")]
+    teile += [("Volk", "Bienen und Brut (geschätzt)")]
+    for i, (gruppe, name) in enumerate(teile):
+        ids[gruppe, name] = new_id()
+        con.execute("INSERT INTO hive_parts(id,gruppe,name,kg,sortOrder,createdAt) VALUES(?,?,?,'',?,?)",
+                    (ids[gruppe, name], gruppe, name, i, now_iso()))
+    for g in (12, 10):
+        dadant, beide, rahmen = f"{g}er Dadant", "10er / 12er Dadant", "Rähmchen"
+        beute = [(dadant, "Boden", 1), (dadant, "Brutraum", 1), (beide, "Varroaschieber", 1),
+                 (beide, "Varroaschieber Anflugbrett", 1), (beide, "Innendeckel", 1), (dadant, "Deckel", 1),
+                 (rahmen, "BR Rähmchen ausgebaut", g), ("Volk", "Bienen und Brut (geschätzt)", 1)]
+        je_hr = [(dadant, "Honigraum", 1), (rahmen, "HR Rähmchen ausgebaut", g)]
+        als_text = lambda liste: json.dumps([{"teilId": ids[gr, n], "anzahl": z} for gr, n, z in liste])
+        con.execute("INSERT INTO hive_setups(id,name,teile,hrTeile,createdAt) VALUES(?,?,?,?,?)",
+                    (new_id(), dadant, als_text(beute), als_text(je_hr), now_iso()))
+
+
+def _kg(v):
+    """Zahl aus "12,5" oder 12.5, sonst None (leer, Text, NaN)."""
+    try: zahl = float(str("" if v is None else v).strip().replace(",", "."))
+    except ValueError: return None
+    return zahl if abs(zahl) < 1e6 else None
+
+
+def _liste(text):
+    """JSON-Text -> Liste von Objekten. Kaputtes zaehlt als leer, damit eine Seite nie daran scheitert."""
+    try: v = json.loads(text or "[]")
+    except (TypeError, ValueError): return []
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def beuten_fehler(con, tabelle, werte):
+    """Meldung, wenn Teil, Setup oder die Beute eines Volks so nicht gespeichert werden kann, sonst None."""
+    if tabelle in ("hive_parts", "hive_setups") and "name" in werte and not str(werte["name"] or "").strip():
+        return "Bitte einen Namen eingeben."
+    if tabelle == "hive_parts" and str(werte.get("kg") or "").strip():
+        kg = _kg(werte["kg"])
+        if kg is None or not 0 <= kg <= BEUTE_MAX_KG: return f"Das Gewicht muss zwischen 0 und {BEUTE_MAX_KG} kg liegen."
+    for feld in {"hive_setups": ("teile", "hrTeile"), "colonies": ("beuteTeile", "gewichtKorrekturen")}.get(tabelle, ()):
+        if not werte.get(feld): continue
+        try: liste = json.loads(werte[feld])
+        except (TypeError, ValueError): liste = None
+        if not isinstance(liste, list) or not all(isinstance(x, dict) for x in liste): return "Die Angaben zur Beute sind ungültig."
+        for x in liste:
+            if feld == "gewichtKorrekturen":
+                kg = _kg(x.get("kg"))
+                if not kg or abs(kg) > BEUTE_MAX_KG: return f"Eine Korrektur braucht ein Gewicht bis {BEUTE_MAX_KG} kg, mit Plus oder Minus."
+                if not str(x.get("grund") or "").strip(): return "Bitte jede Korrektur begründen."
+            elif not isinstance(x.get("teilId"), str) or type(x.get("anzahl")) is not int or not 1 <= x["anzahl"] <= BEUTE_MAX_ANZAHL:
+                return f"Die Anzahl muss zwischen 1 und {BEUTE_MAX_ANZAHL} liegen."
+    if tabelle == "colonies" and werte.get("setupId") and \
+            not con.execute("SELECT 1 FROM hive_setups WHERE id=?", (werte["setupId"],)).fetchone():
+        return "Dieses Standardsetup gibt es nicht mehr."
+    return None
+
+
+def teile_summe(liste, teile):
+    """(kg, Namen der Teile ohne Gewicht). Geloeschte Teile zaehlen nicht."""
+    summe, fehlt = 0.0, []
+    for x in liste:
+        teil = teile.get(x.get("teilId"))
+        if not teil: continue
+        kg = _kg(teil["kg"])
+        if kg is None: fehlt.append(f"{teil['gruppe']}: {teil['name']}" if teil["gruppe"] else teil["name"])
+        else: summe += kg * _ganzzahl(x.get("anzahl"))
+    return summe, fehlt
+
+
+def leergewicht(volk, teile, setups, stand=""):
+    """Leergewicht eines Volks: Setup (oder die abweichenden Teile) plus Honigraeume, oder der Wert von
+    Hand, jeweils plus Korrekturen. kg ist None, solange ein Gewicht fehlt: lieber keine Zahl als eine
+    falsche. stand: nur Honigraeume zaehlen, die an diesem Tag (JJJJ-MM-TT) schon drauf waren."""
+    setup = setups.get(volk["setupId"])
+    hand = _kg(volk["leerGewicht"])
+    if hand is not None and hand <= 0: hand = None
+    korrekturen = _liste(volk["gewichtKorrekturen"])
+    korrektur = sum(_kg(k.get("kg")) or 0 for k in korrekturen)
+    hr = [h for h in _liste(volk["honigRaeume"]) if not stand or str(h.get("date") or "") <= stand]
+    erg = {"kg": None, "quelle": "", "setup": setup["name"] if setup else "", "abweichend": bool(setup and volk["beuteTeile"]),
+           "beute": None, "honigraum": None, "honigraeume": len(hr), "korrektur": round(korrektur, 3), "fehlt": []}
+    if hand is not None:
+        erg.update(quelle="hand", beute=hand)
+        gesamt = hand
+    elif setup:
+        beute, fehlt = teile_summe(_liste(volk["beuteTeile"] or setup["teile"]), teile)
+        je_hr, fehlt_hr = teile_summe(_liste(setup["hrTeile"]), teile) if hr else (0.0, [])
+        fehlt += [f for f in fehlt_hr if f not in fehlt]
+        erg.update(quelle="setup", fehlt=fehlt, beute=round(beute, 3), honigraum=round(je_hr * len(hr), 3))
+        if fehlt: return erg
+        gesamt = beute + je_hr * len(hr)
+    else: return erg
+    erg["kg"] = round(gesamt + korrektur, 2) if gesamt + korrektur > 0 else None
+    return erg
+
+
+def beuten_katalog(con):
+    return ({t["id"]: t for t in rows(con, "SELECT * FROM hive_parts ORDER BY sortOrder,createdAt")},
+            {x["id"]: x for x in rows(con, "SELECT * FROM hive_setups ORDER BY createdAt DESC,name")})
+
+
+def beuten_uebersicht(con):
+    """Alles fuer die Seite "Beuten & Gewichte": Teile, Setups mit Summen, Voelker mit Leergewicht und
+    dem Vorrat aus der letzten Wiegung von Hand."""
+    teile, setups = beuten_katalog(con)
+    voelker = []
+    for v in rows(con, "SELECT c.*,COALESCE(a.name,'') AS ort FROM colonies c LEFT JOIN apiaries a ON a.id=c.apiaryId "
+                       "WHERE COALESCE(c.archived,0)=0 ORDER BY a.name,c.sortOrder,c.name"):
+        ist, tag = _kg(v["currentWeight"]), (v["currentWeightDate"] or "")[:10]
+        damals = leergewicht(v, teile, setups, tag)["kg"] if ist and ist > 0 else None
+        voelker.append({"id": v["id"], "name": v["name"], "apiaryId": v["apiaryId"], "apiaryName": v["ort"],
+                        "setupId": v["setupId"] if v["setupId"] in setups else "",
+                        "beuteTeile": _liste(v["beuteTeile"]), "korrekturen": _liste(v["gewichtKorrekturen"]),
+                        "leerGewicht": v["leerGewicht"] or "", "leer": leergewicht(v, teile, setups),
+                        "vorrat": round(ist - damals, 1) if damals else None, "gewogen": tag})
+    liste = []
+    for x in setups.values():
+        beute, hr = _liste(x["teile"]), _liste(x["hrTeile"])
+        (kg, fehlt), (kg_hr, fehlt_hr) = teile_summe(beute, teile), teile_summe(hr, teile)
+        liste.append({"id": x["id"], "name": x["name"], "teile": beute, "hrTeile": hr,
+                      "kg": None if fehlt else round(kg, 2), "kgHr": None if fehlt_hr else round(kg_hr, 2),
+                      "fehlt": fehlt + [f for f in fehlt_hr if f not in fehlt],
+                      "voelker": sum(v["setupId"] == x["id"] for v in voelker)})
+    return {"teile": list(teile.values()), "setups": sorted(liste, key=lambda x: x["name"]), "voelker": voelker}
+
+
+def beutenteil_loeschen(con, tid):
+    """Teil samt seiner Verwendung in Setups und bei abweichenden Voelkern entfernen."""
+    con.execute("DELETE FROM hive_parts WHERE id=?", (tid,))
+    for tabelle, felder in (("hive_setups", ("teile", "hrTeile")), ("colonies", ("beuteTeile",))):
+        for feld in felder:
+            for z in con.execute(f"SELECT id,{feld} AS liste FROM {tabelle} WHERE {feld} LIKE ?", (f"%{tid}%",)).fetchall():
+                con.execute(f"UPDATE {tabelle} SET {feld}=? WHERE id=?",
+                            (json.dumps([x for x in _liste(z["liste"]) if x.get("teilId") != tid]), z["id"]))
+
+
 def volk_lage(con, cid, zeitraeume):
     """Stand heute: laufende Tracht, Futterverbrauch, Reichweite und was eine Nachfrage wert ist."""
     jetzt = jetzt_ts()
@@ -1534,10 +1689,10 @@ def volk_lage(con, cid, zeitraeume):
     futter = {"verbrauch": None, "vorrat": None, "reichtBis": ""}
     if not tracht and len(letzte) >= VERBRAUCH_MIN_TAGE and sum(letzte) < 0:
         futter["verbrauch"] = round(-sum(letzte) / len(letzte), 3)
-    z = con.execute("SELECT leerGewicht FROM colonies WHERE id=?", (cid,)).fetchone()
-    try: leer = float(str(z["leerGewicht"] or "").replace(",", ".")) if z else 0
-    except ValueError: leer = 0
-    futter["leerGewicht"] = leer or None
+    z = con.execute("SELECT * FROM colonies WHERE id=?", (cid,)).fetchone()
+    wert = leergewicht(z, *beuten_katalog(con)) if z else {"kg": None, "fehlt": []}
+    leer = wert["kg"] or 0
+    futter["leerGewicht"], futter["fehlt"] = leer or None, wert["fehlt"]
     aktuell = tage[-1] if tage and _tage_zwischen(tage[-1]["tag"], heute_iso) <= 2 else None
     if leer > 0 and aktuell:
         futter["vorrat"] = round(max(0, aktuell["gewicht"] - leer), 1)
@@ -2251,6 +2406,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Disposition",f'attachment; filename="{name}-{jahr}.csv"')
                 self.send_header("Content-Length",str(len(daten)))
                 self.end_headers(); return self.wfile.write(daten)
+            if path=="/api/beuten": return self._json(beuten_uebersicht(con))
             if path=="/api/trachten":
                 return self._json(rows(con,"SELECT * FROM trachten ORDER BY name"))
             if path=="/api/settings":
@@ -2423,9 +2579,14 @@ class Handler(BaseHTTPRequestHandler):
 
             if path=="/api/colonies/bulk-update":
                 ids=body.get("ids",[]); fields=body.get("fields",{})
-                allowed={"queenYear","queenNr","queenGen","status","source","scaleId","notes","umlarvDate","zielGewicht"}
+                allowed={"queenYear","queenNr","queenGen","status","source","scaleId","notes","umlarvDate","zielGewicht","setupId"}
                 sets={k:v for k,v in fields.items() if k in allowed}
+                falsch=beuten_fehler(con,"colonies",sets)
+                if falsch: return self._err(400,falsch)
                 if sets and ids:
+                    if "setupId" in sets:   # anderes Setup: die Abweichungen vom alten gelten nicht mehr
+                        con.executemany("UPDATE colonies SET beuteTeile='' WHERE id=? AND COALESCE(setupId,'')<>?",
+                                        [(i,sets["setupId"] or "") for i in ids])
                     sql="UPDATE colonies SET "+", ".join(f"{k}=?" for k in sets)+\
                         " WHERE id IN ("+",".join("?"*len(ids))+")"
                     con.execute(sql, list(sets.values())+ids)
@@ -2520,6 +2681,8 @@ class Handler(BaseHTTPRequestHandler):
             rid=body.get("neueId")
             if rid is not None and not (isinstance(rid,str) and ID_RE.match(rid)):
                 return self._err(400,"Bad id")
+            falsch=beuten_fehler(con,tabelle,werte_aus_body(tabelle,body,"post"))
+            if falsch: return self._err(400,falsch)
             if rid and con.execute(f"SELECT 1 FROM {tabelle} WHERE id=?",(rid,)).fetchone():
                 if tabelle=="honey_lots":
                     falsch=self._los_pruefen(con,werte_aus_body(tabelle,body,"put"),rid)
@@ -2547,9 +2710,9 @@ class Handler(BaseHTTPRequestHandler):
                 werte["status"]="active"; werte["conclusion"]=""
             elif tabelle=="honey_lots":
                 werte["fillDay"]=heute()
-            elif tabelle=="honey_products":
+            elif tabelle in ("honey_products","hive_parts"):
                 werte["sortOrder"]=int(con.execute(
-                    "SELECT COALESCE(MAX(sortOrder),-1)+1 FROM honey_products").fetchone()[0])
+                    f"SELECT COALESCE(MAX(sortOrder),-1)+1 FROM {tabelle}").fetchone()[0])
             elif tabelle in ("honey_sales","honey_costs"):
                 werte["updatedAt"]=jetzt
             elif tabelle=="sirup_calc":
@@ -2578,6 +2741,8 @@ class Handler(BaseHTTPRequestHandler):
             if tabelle=="colonies":
                 fehlt=self._bezug_fehlt(con,tabelle,{k:v for k,v in body.items() if k=="apiaryId"})
                 if fehlt: return self._err(404,fehlt)
+            falsch=beuten_fehler(con,tabelle,werte_aus_body(tabelle,body,"put"))
+            if falsch: return self._err(400,falsch)
             if tabelle=="honey_lots":
                 falsch=self._los_pruefen(con,werte_aus_body(tabelle,body,"put"),rid)
                 if falsch: return self._err(400,falsch)
@@ -2603,7 +2768,9 @@ class Handler(BaseHTTPRequestHandler):
         werte=werte_aus_body(tabelle, body, "put")
         alte_fotos=[]; umzug=False
         if tabelle=="colonies":
-            alt=con.execute("SELECT apiaryId,archived FROM colonies WHERE id=?",(rid,)).fetchone()
+            alt=con.execute("SELECT apiaryId,archived,setupId FROM colonies WHERE id=?",(rid,)).fetchone()
+            if "setupId" in werte and "beuteTeile" not in werte and (werte["setupId"] or "")!=(alt["setupId"] or ""):
+                werte["beuteTeile"]=""   # anderes Setup: die Abweichungen vom alten gelten nicht mehr
             umzug="apiaryId" in werte and werte["apiaryId"]!=alt["apiaryId"] and not alt["archived"]
         elif tabelle=="entries":
             old=con.execute("SELECT photos,photoIds FROM entries WHERE id=?",(rid,)).fetchone()
@@ -2647,7 +2814,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok":True})
         con=db()
         try:
-            m=re.match(r"^/api/(apiaries|colonies|entries|scales|trachten|reminders|honey_harvests|sirup_calc|honey_stir_batches|honey_stir_entries|honey_products|honey_sales|honey_costs|honey_lots|honey_fillings)/([^/]+)$",path)
+            m=re.match(r"^/api/(apiaries|colonies|entries|scales|trachten|reminders|honey_harvests|sirup_calc|honey_stir_batches|honey_stir_entries|honey_products|honey_sales|honey_costs|honey_lots|honey_fillings|hive_parts|hive_setups)/([^/]+)$",path)
             if not m: return self._err(404,"Not found")
             kind,rid=m.group(1),m.group(2)
             if not ID_RE.match(rid): return self._err(400,"Bad id")
@@ -2676,6 +2843,10 @@ class Handler(BaseHTTPRequestHandler):
                     con.execute("DELETE FROM scales WHERE id=?",(rid,))
             elif kind=="trachten":
                 con.execute("DELETE FROM trachten WHERE id=?",(rid,))
+            elif kind=="hive_parts": beutenteil_loeschen(con,rid)
+            elif kind=="hive_setups":
+                con.execute("UPDATE colonies SET setupId='',beuteTeile='' WHERE setupId=?",(rid,))
+                con.execute("DELETE FROM hive_setups WHERE id=?",(rid,))
             elif kind=="honey_stir_batches":
                 ids=[]
                 for e in con.execute("SELECT photos FROM honey_stir_entries WHERE batchId=?",(rid,)).fetchall():
@@ -2810,6 +2981,8 @@ class Handler(BaseHTTPRequestHandler):
              "entries":[parse_entry(r) for r in con.execute("SELECT * FROM entries").fetchall()],
              "scales":rows(con,"SELECT * FROM scales"),
              "trachten":rows(con,"SELECT * FROM trachten"),
+             "hive_parts":rows(con,"SELECT * FROM hive_parts"),
+             "hive_setups":rows(con,"SELECT * FROM hive_setups"),
              "honey_harvests":rows(con,"SELECT * FROM honey_harvests"),
              "reminders":[parse_reminder(r) for r in con.execute("SELECT * FROM reminders").fetchall()],
              "sirup_calc":rows(con,"SELECT * FROM sirup_calc"),
@@ -2856,6 +3029,7 @@ class Handler(BaseHTTPRequestHandler):
                 (s.get("key",""),s.get("value","")))
         if abfueller:
             con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('abfuellerKey',?)",(abfueller["value"],))
+        if "hive_parts" not in body: beuten_anlegen(con)   # Backups vor v3.0.01 kennen noch keine Beuten
         zeitraeume_abgleichen(con)   # Backups vor v2.9.88 kennen noch keine Zeitraeume
         con.commit()
         verwaiste_fotos_zurueckholen(referenced_photo_ids(con))

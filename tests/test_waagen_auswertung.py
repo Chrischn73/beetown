@@ -153,3 +153,15 @@ def test_abfragen(app, uhr, volk):
                            "saison": {"kg": 0, "tage": 0, "trachttage": 0, "besterTag": "", "besterKg": None}}
     assert app.request("GET", f"/api/waagen/{volk.waage}/auswertung?jahr=2026")[0] == 404
     assert app.request("GET", f"/api/waagen_voelker/{volk.id}/auswertung?jahr=x")[0] == 400
+
+
+def test_vorrat_mit_leergewicht_aus_dem_setup(app, volk, uhr):
+    """Setup statt Handwert: der Vorrat an der Waage nimmt dieselbe Rechnung (seit v3.0.01)."""
+    jetzt = datetime.fromtimestamp(app.server.jetzt_ts())
+    g = volk.messen(jetzt - timedelta(days=5), jetzt, lambda d: 0)
+    s = app.get("/api/beuten")["setups"][0]
+    app.put(f"/api/colonies/{volk.id}", {"setupId": s["id"]})
+    f = volk.uebersicht()["futter"]; assert f["vorrat"] is None and len(f["fehlt"]) == 8
+    for t in app.get("/api/beuten")["teile"]: app.put(f"/api/hive_parts/{t['id']}", {"kg": "1"})
+    app.put(f"/api/colonies/{volk.id}", {"gewichtKorrekturen": '[{"kg": 2, "grund": "Stein"}]'})
+    f = volk.uebersicht()["futter"]; assert f["leerGewicht"] == 19 and f["vorrat"] == pytest.approx(g - 19, abs=0.06)

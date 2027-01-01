@@ -1057,3 +1057,28 @@ body.has-bottom-nav #app{padding-bottom:calc(5.5rem + var(--safe-bottom))}
 .wa-legende{display:flex; align-items:center; gap:.4rem; margin:-.3rem 0 .6rem .4rem; font-size:.78rem; color:var(--ink-soft)}
 .wa-legende i{width:8px; height:8px; border-radius:50%}
 .wa-details summary{cursor:pointer; padding:.5rem .2rem; font-weight:600}
+
+/* ---------- Beuten & Gewichte (v3.0.01) ---------- */
+.beu-titel{margin:.9rem 0 .2rem; font-size:.95rem; color:var(--ink-soft)}
+.beu-teil{display:grid; grid-template-columns:minmax(0,1fr) 6rem 1.4rem; align-items:center; gap:.5rem; padding:.2rem 0}
+.beu-teil .inp{text-align:right; margin:0}
+.beu-name{min-height:44px; padding:0; border:0; background:none; color:var(--ink); font:inherit; text-align:left; cursor:pointer; overflow-wrap:anywhere}
+.beu-anzahl{width:100%; border-collapse:collapse}
+.beu-anzahl th{text-align:left; font-weight:500; padding:.2rem .4rem .2rem 0}
+.beu-anzahl thead th{font-size:.78rem; color:var(--ink-soft); text-align:center}
+.beu-anzahl th small{display:block; color:var(--ink-soft)}
+.beu-anzahl td{width:4.4rem; padding:.2rem 0 .2rem .4rem}
+.beu-anzahl .inp{text-align:center; margin:0; padding-left:.3rem; padding-right:.3rem}
+.beu-anzahl .beu-gruppe th{padding-top:.8rem; font-weight:700; color:var(--ink-soft)}
+.beu-summe{margin-top:1rem; padding:.6rem .8rem; background:var(--bg); border:1px solid var(--line); border-radius:var(--radius)}
+.beu-summe > div:not(.wa-fehler){display:flex; justify-content:space-between; gap:1rem; padding:.1rem 0; font-variant-numeric:tabular-nums}
+.beu-summe > div > :first-child{min-width:0; overflow-wrap:anywhere}
+.beu-summe > div > :last-child{white-space:nowrap}
+.beu-summe .wa-fehler{overflow-wrap:anywhere}
+.beu-korr{display:grid; grid-template-columns:minmax(0,1fr) 5.5rem auto; gap:.4rem; align-items:center; margin-bottom:.8rem}
+.beu-korr .inp{margin:0}
+.beu-korr-grund,.beu-korr small{grid-column:1 / -1}
+.beu-korr small:empty{display:none}
+.beu-voelker tbody tr{cursor:pointer}
+.beu-voelker tbody th small{max-width:9rem; margin-left:0}
+.beu-ort{margin-top:.9rem}

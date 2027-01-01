@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.90';
+const APP_VERSION = 'v3.0.01';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -1687,7 +1687,7 @@ function go(view, params={}) {
 /* Zusaetzliche Ansichten, in denen ein Leisten-Button als "aktiv" gilt */
 const BAR_ACTIVE_EXTRA = {
   varroacount:['varroahistory'], honeystir:['honeystirbatch'], abfuellung:['abfuelllos'],
-  fuetterung:['sirupcalc','fuetterungsvorschlag'], waagen:['waage']
+  fuetterung:['sirupcalc','fuetterungsvorschlag'], waagen:['waage'], settings:['beuten']
 };
 function homeBtnLabel(key) {
   const c = HOME_BTN_SIZE_CONFIG.find(x => x.key===key);
@@ -1798,6 +1798,7 @@ async function render() {
     if(nav.view==='requeue') return await renderRequeue();
     if(nav.view==='waagen') return await renderWaagen();
     if(nav.view==='waage') return await renderWaage();
+    if(nav.view==='beuten') return await renderBeuten();
   } catch(e) {
     if(renderNr!==_renderNr) return; // Fehler einer schon verlassenen Ansicht
     app.innerHTML=`<div class="banner-error">${esc(e.message)}
@@ -1811,6 +1812,7 @@ backBtn.addEventListener('click',()=>{
   if(nav.view==='honeystirbatch'){ go('honeystir'); return; }
   if(nav.view==='abfuelllos'){ go('abfuellung'); return; }
   if(nav.view==='waage'){ go('waagen'); return; }
+  if(nav.view==='beuten'){ go('settings'); return; }
   if(['waagen','colonies','settings','archive','all','honey','honeystir','abfuellung','verkauf','fuetterung','gewicht','lastentries','varroacount','varroahistory','sirupcalc','fuetterungsvorschlag','requeue'].includes(nav.view)) go('apiaries');
 });
 
@@ -2771,15 +2773,19 @@ async function bulkMoveForm(currentApiaryId, colonies) {
 }
 
 async function bulkColonyForm(colonies) {
-  openModal('Völker bearbeiten',`
+  const beuten = await formularDaten(()=>apiGet('./api/beuten'));
+  if(!beuten) return;
+  const back = openModal('Völker bearbeiten',`
     <p class="muted">Wähle Völker aus. Nur ausgefüllte Felder werden überschrieben.</p>
     <label class="lbl">Völker auswählen *</label>
+    <label class="check-item"><input type="checkbox" id="col-alle"><span><strong>Alle auswählen</strong></span></label>
     <div class="check-list">
       ${colonies.map((c)=>`<label class="check-item">
         <input type="checkbox" class="col-check" value="${c.id}"><span>${esc(c.name)}</span></label>`).join('')}
     </div>
     ${field('Herkunft','source','')}
     ${selectField('Zustand','status','',[['','— nicht ändern —'],['ok','In Ordnung'],['watch','Beobachten'],['varroa','Varroa?'],['weak','Schwach'],['dead','Tot'],['dissolved','Aufgelöst']])}
+    ${beuten.setups.length ? selectField('Standardsetup der Beute','setup','',[['','— nicht ändern —'],...beuten.setups.map(s=>[s.id,s.name]),['kein','Setup entfernen']]) : ''}
     ${textareaField('Notiz (wird überschrieben)','notes','')}
     <label class="lbl" style="margin-top:.5rem">Umlarvdatum (leer = nicht ändern)</label>
     <input class="inp" name="umlarvDate" type="date" value="">`,
@@ -2791,10 +2797,13 @@ async function bulkColonyForm(colonies) {
       if(data.status)          fields.status      = data.status;
       if(data.notes.trim())    fields.notes       = data.notes.trim();
       if(data.umlarvDate)      fields.umlarvDate  = data.umlarvDate;
+      if(data.setup)           fields.setupId     = data.setup==='kein' ? '' : data.setup;
       if(Object.keys(fields).length===0) return alert('Kein Feld ausgewählt.');
+      if('setupId' in fields && !setupWechselOk(beuten.voelker, ids, fields.setupId)) return;
       await api('POST','./api/colonies/bulk-update',{ids,fields});
       close(); if(nav.view==='colonies') renderColonies();
     },null);
+  back.querySelector('#col-alle').onchange = (e) => back.querySelectorAll('.col-check').forEach(c=>c.checked=e.target.checked);
 }
 
 /* Daten fuer ein Formular laden, bevor es sich oeffnet. null = nicht oeffnen: Es laedt schon eines
@@ -2812,9 +2821,11 @@ async function colonyForm(apiaryId, existing) {
   const geladen = await formularDaten(() => Promise.all([
     apiGet('./api/scales'),
     existing ? null : apiGet('./api/settings').catch(()=>({})),
+    apiGet('./api/beuten'),
   ]));
   if(!geladen) return;
-  const [scales, einst] = geladen;
+  const [scales, einst, beuten] = geladen;
+  const setupVal = beuten.setups.some((s)=>s.id===existing?.setupId) ? existing.setupId : '';
   const scaleOpts = [['','— keine —'], ...scales.map((s)=>[s.id, s.name])];
   const scaleVal = scales.some((s)=>s.id===existing?.scaleId) ? existing.scaleId : ''; // Waage geloescht -> keine
   let defaultZiel = existing?.zielGewicht || '';
@@ -2833,6 +2844,8 @@ async function colonyForm(apiaryId, existing) {
     ${field('Aktuelles Gewicht (kg)','currentWeight',existing?.currentWeight||'','','number')}
     ${existing?.currentWeightDate ? `<p class="muted" style="margin:.1rem 0 .5rem">Stand: ${fmtDate(existing.currentWeightDate)}</p>` : ''}
     ${field('Ziel-Gewicht (kg)','zielGewicht',defaultZiel,'','number')}
+    ${selectField('Standardsetup der Beute','setupId',setupVal,[['','— keins —'],...beuten.setups.map((s)=>[s.id,s.name])])}
+    ${existing?'<button type="button" class="btn btn-ghost block" id="m-beute" style="margin-top:.6rem">Leergewicht, Teile und Korrekturen</button>':''}
     </div>
     <hr class="form-divider">
     <div class="form-block">
@@ -2913,6 +2926,12 @@ async function colonyForm(apiaryId, existing) {
   wireHR(existing);
 
   if(existing){
+    /* Speichert fuer sich; das Volk-Formular bleibt offen und kennt danach den neuen Stand */
+    document.getElementById('m-beute').onclick=()=>beuteForm(existing.id, (neu)=>{
+      Object.assign(existing, neu);
+      const wahl=document.querySelector('.modal-body [name="setupId"]'); if(wahl) wahl.value=neu.setupId;
+      showToast('Leergewicht gespeichert'); beuteInfo(existing.id);
+    });
     const ab=document.getElementById('m-archive');
     /* Diese Knoepfe schliessen das Formular, ohne es zu speichern */
     const eingabenVerwerfen=()=>!ab?.closest('.modal-back')?._geaendert?.()
@@ -3005,6 +3024,7 @@ async function renderColony() {
         <div class="card-sub">${queenInfoLine(colony)}</div>
         ${colony.notes?`<div class="note-block">${esc(colony.notes)}</div>`:''}
         <div id="umlarv-info-block"></div>
+        <div id="beute-info" class="card-sub card-sub-wrap"></div>
         ${(colony.weiselprobeDate || colony.kaefigungDate || colony.koeniginFreiDate) ? `
         <div class="umlarv-info">
           ${colony.weiselprobeDate ? `
@@ -3066,6 +3086,7 @@ async function renderColony() {
     const block = document.getElementById('umlarv-info-block');
     if (block) block.innerHTML = umlarvInfo(colony, settings);
   }).catch(()=>{});
+  if(!isArchived) beuteInfo(colony.id);
   const waageBtn=$('#open-waage');
   if(waageBtn) waageBtn.onclick=()=>waageOeffnen({volkId:colony.id}, 'colony', {backScrollY:nav.backScrollY, from:nav.from, fromParams:nav.fromParams, restoreScrollY:window.scrollY});
   if(!isArchived){
@@ -6006,8 +6027,8 @@ async function renderGewicht() {
     }
   }catch(_){}
   const fmtKg = (n) => n.toFixed(1).replace('.',',');
-  const [apiaries, voelker, gewichtSettings] = await Promise.all([
-    apiGet('./api/apiaries'), ladeAlleVoelker(), apiGet('./api/settings')]);
+  const [apiaries, voelker, gewichtSettings, beuten] = await Promise.all([
+    apiGet('./api/apiaries'), ladeAlleVoelker(), apiGet('./api/settings'), apiGet('./api/beuten').catch(()=>({voelker:[]}))]);
   if(veraltet()) return;
   // BK-Standorte ausschließen
   const fullList = voelker.filter(c => !isBkName(c._apiaryName));
@@ -6065,10 +6086,14 @@ async function renderGewicht() {
     <div id="gewicht-body"></div>
     <div style="padding:1rem .8rem .5rem;display:flex;flex-direction:column;gap:.5rem">
       <button class="btn btn-primary" id="btn-set-ziel">🎯 Ziel-Gewicht setzen</button>
+      <button class="btn btn-ghost" id="btn-beuten">📦 Beuten &amp; Gewichte</button>
       <button class="btn btn-ghost btn-sm" id="btn-print-gewicht" style="align-self:flex-end">🖨 Drucken</button>
     </div>`;
 
   const bodyEl = document.getElementById('gewicht-body');
+  /* Futter = gewogenes Gewicht minus Leergewicht, nur wo es ein Leergewicht gibt */
+  let futter = new Map(beuten.voelker.map(v=>[v.id, vorratText(v)]));
+  const futterNeu = () => apiGet('./api/beuten').then(b=>{ futter = new Map(b.voelker.map(v=>[v.id, vorratText(v)])); if(bodyEl.isConnected) renderList(); }).catch(()=>{});
   const renderList = () => {
     bodyEl.innerHTML = all.length === 0 ? emptyState('Keine Völker','Keine Völker (ohne BK) vorhanden.') : `
       <div style="display:grid;grid-template-columns:1fr 52px 52px 60px;gap:.5rem;padding:0 .8rem;font-size:.72rem;color:var(--ink-soft);margin-bottom:.25rem">
@@ -6087,7 +6112,7 @@ async function renderGewicht() {
           return `
             <li class="card gewicht-item${needsWeighing?' gewicht-item-open':''}" data-id="${esc(c.id)}" data-apiary="${esc(c.apiaryId)}"
                 style="display:grid;grid-template-columns:1fr 52px 52px 60px;gap:.5rem;align-items:center;padding:.55rem .8rem;touch-action:manipulation;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none">
-              <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600">${esc(c.name)}</div>
+              <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600">${esc(c.name)}${futter.get(c.id)?`<div class="muted small" style="font-weight:400;white-space:normal">Futter ${futter.get(c.id)}</div>`:''}</div>
               <div style="text-align:right;font-size:.85rem;color:var(--ink-soft);font-variant-numeric:tabular-nums;line-height:1.2">${hasCur ? fmtKg(cur) : '–'}${c.currentWeightDate ? `<div style="font-size:.62rem;opacity:.75">${fmtDateShort(c.currentWeightDate)}</div>` : ''}</div>
               <div style="text-align:right;font-size:.85rem;color:var(--ink-soft);font-variant-numeric:tabular-nums">${hasZiel ? fmtKg(ziel) : '–'}</div>
               <div style="text-align:right;font-size:.85rem;font-weight:650;color:${fehltColor};font-variant-numeric:tabular-nums">${fehltText}</div>
@@ -6280,8 +6305,8 @@ async function renderGewicht() {
         return alert(`${savedColony.name} nicht gespeichert: ${err.message}`);
       }
       finally{ speichert=false; }
-      if(!back.isConnected){ renderList(); return; }
-      renderList();
+      renderList(); futterNeu();
+      if(!back.isConnected) return;
       let toastMsg = `<div style="font-size:1.3rem;font-weight:800;margin-bottom:.2rem">${esc(savedColony.name)}</div>✅ ${fmtKg(newWeight)} kg gespeichert`;
       if(!nichtAelter){
         toastMsg += `<div style="margin-top:.3rem;font-size:.78rem;font-weight:400;opacity:.85">Älteres Datum – nur in der Stockkarte, aktuelles Gewicht bleibt ${fmtKg(savedOldCur)} kg.</div>`;
@@ -6320,6 +6345,8 @@ async function renderGewicht() {
   document.getElementById('gewicht-rueckwaerts-toggle').onchange = (ev) => {
     editBackwards = ev.target.checked;
   };
+
+  document.getElementById('btn-beuten').onclick = () => go('beuten', {from:'gewicht', fromParams:{from:nav.from, fromParams:nav.fromParams, restoreScrollY:window.scrollY}});
 
   document.getElementById('btn-set-ziel').onclick = () => {
     openModal('Ziel-Gewicht setzen', `
@@ -7573,7 +7600,7 @@ async function renderWaage() {
   $('#wa-zurueck').onclick = () => zeige(art, versatz+1);
   $('#wa-vor').onclick = () => zeige(art, versatz-1);
   const leer = $('#wa-leergewicht');
-  if(leer) leer.onclick = () => leergewichtForm(w);
+  if(leer) leer.onclick = () => beuteForm(w.id, ()=>{ if(nav.view==='waage') renderWaage(); });
   app.querySelectorAll('[data-stockkarte]').forEach(b=>b.onclick=()=>go('colony', {colonyId:w.id, apiaryId:w.apiaryId, from:'waage', fromParams:{volkId:w.id, waageId:undefined, waageArt:art, waageVersatz:versatz, from:nav.from, fromParams:nav.fromParams, restoreScrollY:window.scrollY}}));
   const bearb = $('#wa-bearbeiten');
   if(bearb) bearb.onclick = () => scaleForm(w, ()=>{ if(nav.view==='waage') renderWaage(); });
@@ -7593,7 +7620,7 @@ function waageAuswertung(w, a) {
   for(const t of [...a.trachten].reverse()) karten.push(zeile(t.laeuft ? '🌼 läuft gerade' : '🌼 beendet', `${trachtText(t)}<br>Bester Tag ${kgDiff(t.besterKg)} kg am ${tagKurz(t.besterTag)}`));
   const futter = !f ? '' : `<h2 class="section-h">Futter heute</h2><ul class="card-list">${zeile('🍬 Verbrauch und Vorrat', [
       f.verbrauch ? `Verbrauch der letzten 4 Wochen: <strong>${KG(f.verbrauch*30)} kg im Monat</strong> (${KG(f.verbrauch*1000,0)} g am Tag)` : w.tracht ? 'Kein Verbrauch, die Tracht läuft.' : 'Verbrauch: noch zu wenige Tage mit Messwerten.',
-      f.vorrat!=null ? `Vorrat etwa <strong>${KG(f.vorrat)} kg</strong>${f.reichtBis ? `, reicht bei gleichem Verbrauch bis ${fmtDate(f.reichtBis)}.${[9,10,11,0,1].includes(new Date().getMonth()) ? ' Mit Brut ab Februar steigt der Verbrauch.' : ''}` : ''}` : f.leerGewicht ? 'Vorrat: zurzeit kein Gewicht.' : 'Für den Vorrat fehlt das Leergewicht.'].join('<br>'),
+      f.vorrat!=null ? `Vorrat etwa <strong>${KG(f.vorrat)} kg</strong>${f.reichtBis ? `, reicht bei gleichem Verbrauch bis ${fmtDate(f.reichtBis)}.${[9,10,11,0,1].includes(new Date().getMonth()) ? ' Mit Brut ab Februar steigt der Verbrauch.' : ''}` : ''}` : f.leerGewicht ? 'Vorrat: zurzeit kein Gewicht.' : f.fehlt?.length ? `Für den Vorrat noch nicht gewogen: ${f.fehlt.map(esc).join(', ')}.` : 'Für den Vorrat fehlt das Leergewicht.'].join('<br>'),
     w.apiaryId ? `<button class="btn btn-ghost btn-sm" id="wa-leergewicht">Leergewicht</button>` : '')}</ul>`;
   const s = a.saison;
   if(!s.tage && !a.monate.length && !karten.length) return futter;
@@ -7608,16 +7635,264 @@ function waageAuswertung(w, a) {
       <tbody>${a.monate.map(m=>`<tr><th scope="row">${MONATE_LANG[m.monat-1]}</th><td class="num${m.kg<=-0.5?' wa-minus':''}">${kgDiff(m.kg)}</td><td class="num">${m.tage}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
     <p class="muted small">Ernte, Honigräume, Futter und andere Sprünge sind herausgerechnet, der Zuwachs des Tages bleibt.</p>`;
 }
-function leergewichtForm(w) {
-  openModal('Leergewicht', `
-    <p class="muted">${esc(w.name)}: Was wiegt die Beute ohne Futter, also Kästen, Deckel, Waben und Bienen? Nach einem Umbau (Zarge dazu oder weg) bitte anpassen. Leer lassen schaltet die Berechnung ab.</p>
-    ${field('Leergewicht (kg)','leerGewicht',w.futter?.leerGewicht??'',false,'number')}`,
+/* ---------- Beuten & Gewichte: Teile, Standardsetups, Leergewicht je Volk (seit v3.0.01) ---------- */
+const kgFein = (v) => v==null ? '–' : v.toLocaleString('de-DE', {minimumFractionDigits:1, maximumFractionDigits:3});
+const teilName = (t) => [t.gruppe, t.name].filter(Boolean).join(': ');
+const teilKg = (t) => String(t?.kg??'').trim()==='' ? null : parseDecimal(t.kg);
+const fehltText = (n) => n===1 ? '1 Gewicht fehlt' : `${n} Gewichte fehlen`;
+/* Wie teile_summe() in server.py: ohne ein Gewicht gibt es keine Summe, geloeschte Teile zaehlen nicht */
+function teileSumme(liste, teile) {
+  let kg = 0; const fehlt = [];
+  for(const x of liste) {
+    const t = teile.find(t=>t.id===x.teilId);
+    if(!t) continue;
+    const g = teilKg(t);
+    if(g==null) fehlt.push(teilName(t)); else kg += g*x.anzahl;
+  }
+  return {kg, fehlt};
+}
+const nachGruppen = (teile) => [...new Set(teile.map(t=>t.gruppe||''))].map(g=>[g, teile.filter(t=>(t.gruppe||'')===g)]);
+/* Tabelle mit Anzahl je Teil; spalten = [[Feldname, Titel, Liste], ...] */
+function anzahlTabelle(teile, spalten) {
+  return `<table class="beu-anzahl"><thead><tr><th></th>${spalten.map(([,titel])=>`<th>${titel}</th>`).join('')}</tr></thead><tbody>
+    ${nachGruppen(teile).map(([g, liste])=>`<tr class="beu-gruppe"><th colspan="${spalten.length+1}">${esc(g||'Ohne Gruppe')}</th></tr>
+      ${liste.map(t=>`<tr><th scope="row">${esc(t.name)}<small>${teilKg(t)==null?'noch nicht gewogen':kgFein(teilKg(t))+' kg'}</small></th>
+        ${spalten.map(([feld, titel, werte])=>`<td><input class="inp" type="number" inputmode="numeric" min="0" max="99" step="1" data-feld="${feld}" data-teil="${esc(t.id)}" aria-label="${esc(teilName(t))}, ${titel}" placeholder="0" value="${werte.find(x=>x.teilId===t.id)?.anzahl??''}"></td>`).join('')}</tr>`).join('')}`).join('')}
+    </tbody></table>`;
+}
+function anzahlLesen(root, feld) {
+  return [...root.querySelectorAll(`input[data-feld="${feld}"]`)].map(i=>({teilId:i.dataset.teil, anzahl:Math.trunc(+i.value)||0})).filter(x=>x.anzahl!==0);
+}
+const gleicheTeile = (a, b) => a.length===b.length && a.every(x=>b.some(y=>y.teilId===x.teilId && y.anzahl===x.anzahl));
+
+async function renderBeuten() {
+  const veraltet = ansichtBeginnt();
+  setHeader('Beuten & Gewichte', true);
+  let d = await apiGet('./api/beuten');
+  if(veraltet()) return;
+  const offen = d.teile.filter(t=>teilKg(t)==null).length;
+  app.innerHTML = `
+    <p class="muted small">Gewicht eines Volks minus Leergewicht ergibt das Futter. Das Leergewicht rechnet BeeTown aus den Teilen zusammen. Die Honigräume, die beim Volk eingetragen sind, zählen automatisch mit.</p>
+    <h2 class="section-h">1. Teile wiegen</h2>
+    <details class="wa-details" ${offen?'open':''}><summary id="beu-stand"></summary>
+      <p class="muted small">Gewicht je Stück in kg, zum Beispiel 0,25. Zum Umbenennen oder Löschen den Namen antippen.</p>
+      ${nachGruppen(d.teile).map(([g, liste])=>`<h3 class="beu-titel">${esc(g||'Ohne Gruppe')}</h3>
+        ${liste.map(t=>`<div class="beu-teil"><button type="button" class="beu-name" data-teil="${esc(t.id)}">${esc(t.name)}</button>
+          <input class="inp" type="text" inputmode="decimal" data-kg="${esc(t.id)}" aria-label="${esc(teilName(t))}, Gewicht in kg" placeholder="–" value="${teilKg(t)==null?'':esc(kgFein(teilKg(t)))}"><span>kg</span></div>`).join('')}`).join('')}
+      <button type="button" class="btn btn-ghost block" id="beu-teil-neu" style="margin-top:.6rem">+ Teil</button>
+    </details>
+    <div id="beu-rest"></div>`;
+  const neu = () => { if(nav.view==='beuten') renderBeuten(); };
+  /* Setups und Voelker neu zeichnen, ohne die Gewichtsfelder anzufassen: Man tippt sie der Reihe nach durch */
+  const zeichne = () => {
+    const f = d.teile.filter(t=>teilKg(t)==null).length;
+    $('#beu-stand').textContent = `${d.teile.length} Teile${f ? ', '+fehltText(f) : ', alle gewogen'}`;
+    $('#beu-rest').innerHTML = `
+      <h2 class="section-h">2. Standardsetups</h2>
+      <ul class="card-list">${d.setups.map(s=>`<li class="card" data-setup="${esc(s.id)}" role="button" tabindex="0" style="cursor:pointer"><div class="card-main">
+        <div class="card-title">${esc(s.name)}</div>
+        <div class="card-sub card-sub-wrap">${s.kg!=null ? `ohne Honigraum <strong>${KG(s.kg)} kg</strong>` : ''}${s.kg!=null && s.kgHr!=null ? ` · je Honigraum ${KG(s.kgHr)} kg` : ''}${s.kg!=null||s.kgHr!=null?' · ':''}${s.voelker===1?'1 Volk':s.voelker+' Völker'}</div>
+        ${s.fehlt.length ? `<div class="wa-fehler">⚠ ${fehltText(s.fehlt.length)}${s.fehlt.length<=3?': '+s.fehlt.map(esc).join(', '):''}</div>` : ''}</div></li>`).join('') || '<li class="card muted" style="justify-content:center">Noch kein Setup</li>'}</ul>
+      <button type="button" class="btn btn-ghost block" id="beu-setup-neu" style="margin-top:.5rem">+ Setup</button>
+      <h2 class="section-h">3. Völker</h2>
+      ${d.voelker.length ? `<button type="button" class="btn btn-primary block" id="beu-zuweisen" ${d.setups.length?'':'disabled'}>Setup mehreren Völkern zuweisen</button>
+      <p class="muted small">Ein Volk antippen, um Teile abweichend einzustellen oder eine Korrektur einzutragen.</p>
+      <table class="data-table data-table-compact wa-tabelle beu-voelker"><thead><tr><th>Volk</th><th>Setup</th><th class="num">Leergewicht</th></tr></thead>
+        <tbody>${d.voelker.map(v=>`<tr data-volk="${esc(v.id)}" role="button" tabindex="0"><th scope="row">${esc(v.name)}<small>${esc(v.apiaryName)}</small></th>
+          <td class="wrap">${esc(leerQuelle(v.leer))||'–'}</td><td class="num">${v.leer.kg!=null ? `<strong>${KG(v.leer.kg)} kg</strong>` : v.leer.fehlt.length ? `<span class="wa-minus">${fehltText(v.leer.fehlt.length)}</span>` : '–'}</td></tr>`).join('')}</tbody></table>`
+      : '<p class="muted">Noch keine Völker.</p>'}`;
+    const tippen = (sel, f) => app.querySelectorAll(sel).forEach(el=>{ el.onclick=()=>f(el); el.onkeydown=(e)=>{ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); f(el); } }; });
+    tippen('[data-setup]', el=>setupForm(d, d.setups.find(s=>s.id===el.dataset.setup), neu));
+    tippen('[data-volk]', el=>beuteForm(el.dataset.volk, neu));
+    $('#beu-setup-neu').onclick = () => setupForm(d, null, neu);
+    const zu = $('#beu-zuweisen'); if(zu) zu.onclick = () => setupZuweisen(d, neu);
+  };
+  zeichne();
+  $('#beu-teil-neu').onclick = () => teilForm(d, null, neu);
+  app.querySelectorAll('.beu-name').forEach(b=>b.onclick=()=>teilForm(d, d.teile.find(t=>t.id===b.dataset.teil), neu));
+  app.querySelectorAll('[data-kg]').forEach(inp=>inp.onchange=async()=>{
+    const teil = d.teile.find(t=>t.id===inp.dataset.kg), v = inp.value.trim();
+    const zurueck = () => { inp.value = teilKg(teil)==null ? '' : kgFein(teilKg(teil)); };
+    if(v && !gewichtOk(v)) { showToast('⚠ Bitte ein Gewicht zwischen 0 und 200 kg eingeben.', 5000); return zurueck(); }
+    try {
+      const kg = v ? String(parseDecimal(v)) : '';
+      await api('PUT', './api/hive_parts/'+teil.id, {kg});
+      teil.kg = kg; zurueck();
+      const frisch = await apiGet('./api/beuten');
+      if(nav.view!=='beuten' || !inp.isConnected) return;
+      d.setups = frisch.setups; d.voelker = frisch.voelker; zeichne();
+    } catch(e) { showToast('⚠ '+e.message, 6000); zurueck(); }
+  });
+}
+const gewichtOk = (v) => /^\d{1,3}([.,]\d+)?$/.test(v.trim()) && parseDecimal(v)<=200;
+const leerQuelle = (l) => l.quelle==='hand' ? 'von Hand' : l.setup ? l.setup+(l.abweichend?' (angepasst)':'') : '';
+
+function teilForm(d, teil, after) {
+  const gruppen = [...new Set(d.teile.map(t=>t.gruppe).filter(Boolean))];
+  openModal(teil?'Teil bearbeiten':'Neues Teil', `
+    ${field('Name','name',teil?.name,true)}
+    <label class="lbl">Gruppe</label><input class="inp" name="gruppe" list="beu-gruppen" value="${esc(teil?.gruppe??'')}" placeholder="z. B. 12er Dadant">
+    <datalist id="beu-gruppen">${gruppen.map(g=>`<option value="${esc(g)}">`).join('')}</datalist>
+    <label class="lbl">Gewicht je Stück (kg)</label><input class="inp" name="kg" type="text" inputmode="decimal" value="${teil&&teilKg(teil)!=null?esc(kgFein(teilKg(teil))):''}" placeholder="leer = noch nicht gewogen">`,
+    async(data, close, neu)=>{
+      const kg = data.kg.trim();
+      if(!data.name.trim()) return alert('Bitte einen Namen eingeben.');
+      if(kg && !gewichtOk(kg)) return alert('Bitte ein Gewicht zwischen 0 und 200 kg eingeben.');
+      const werte = {name:data.name.trim(), gruppe:data.gruppe.trim(), kg:kg?String(parseDecimal(kg)):''};
+      if(teil) await api('PUT','./api/hive_parts/'+teil.id, werte); else await api('POST','./api/hive_parts', {...werte, neueId:neu});
+      close(); after();
+    },
+    teil ? async(close)=>{
+      const in_ = d.setups.filter(s=>[...s.teile,...s.hrTeile].some(x=>x.teilId===teil.id)).map(s=>s.name);
+      const n = d.voelker.filter(v=>v.beuteTeile.some(x=>x.teilId===teil.id)).length;
+      if(!confirm(`„${teilName(teil)}“ löschen?${in_.length||n ? `\n\nEs steckt in ${[in_.join(', '), n&&`${n} angepassten Völkern`].filter(Boolean).join(' und ')}. Dort wird es entfernt, das Leergewicht sinkt entsprechend.` : ''}`)) return;
+      await api('DELETE','./api/hive_parts/'+teil.id); close(); after();
+    } : null, true);
+}
+
+function setupForm(d, setup, after) {
+  const back = openModal(setup?'Setup bearbeiten':'Neues Setup', `
+    ${field('Name','name',setup?.name,true)}
+    <p class="muted small">Wie viele Stück gehören dazu? Die Spalte „je HR“ zählt für jeden Honigraum, der beim Volk eingetragen ist.</p>
+    ${anzahlTabelle(d.teile, [['b','Beute',setup?.teile||[]], ['h','je HR',setup?.hrTeile||[]]])}
+    <div class="beu-summe" aria-live="polite"></div>`,
+    async(data, close, neu)=>{
+      const teile = anzahlLesen(back,'b'), hrTeile = anzahlLesen(back,'h');
+      if(!data.name.trim()) return alert('Bitte einen Namen eingeben.');
+      if(!teile.length) return alert('Bitte mindestens ein Teil in der Spalte „Beute“ eintragen.');
+      const werte = {name:data.name.trim(), teile:JSON.stringify(teile), hrTeile:JSON.stringify(hrTeile)};
+      if(setup) await api('PUT','./api/hive_setups/'+setup.id, werte); else await api('POST','./api/hive_setups', {...werte, neueId:neu});
+      close(); after();
+    },
+    setup ? async(close)=>{
+      if(!confirm(`Setup „${setup.name}“ löschen?${setup.voelker ? `\n\n${setup.voelker===1?'1 Volk hat':setup.voelker+' Völker haben'} dann kein Setup mehr und damit auch kein berechnetes Leergewicht.` : ''}`)) return;
+      await api('DELETE','./api/hive_setups/'+setup.id); close(); after();
+    } : null, true);
+  const rechne = () => {
+    const b = teileSumme(anzahlLesen(back,'b'), d.teile), h = teileSumme(anzahlLesen(back,'h'), d.teile);
+    const text = (s) => s.fehlt.length ? fehltText(s.fehlt.length) : KG(s.kg)+' kg';
+    back.querySelector('.beu-summe').innerHTML = `<div><span>Ohne Honigraum</span><strong>${text(b)}</strong></div><div><span>Je Honigraum</span><strong>${text(h)}</strong></div>`;
+  };
+  back.querySelector('.modal-body').addEventListener('input', rechne); rechne();
+}
+
+/* Ein anderes Setup verwirft die angepassten Teile eines Volks: vorher fragen */
+function setupWechselOk(voelker, ids, setupId) {
+  const weg = voelker.filter(v=>ids.includes(v.id) && v.beuteTeile.length && v.setupId!==setupId).map(v=>v.name);
+  return !weg.length || confirm(`Angepasste Teile gehen verloren bei: ${weg.join(', ')}.\n\nTrotzdem das Setup ändern? Korrekturen bleiben.`);
+}
+function setupZuweisen(d, after) {
+  const voelker = d.voelker.filter(v=>!isBkName(v.apiaryName));
+  const orte = [...new Set(voelker.map(v=>v.apiaryId))].map(id=>voelker.filter(v=>v.apiaryId===id));
+  const back = openModal('Setup zuweisen', `
+    ${selectField('Setup','setupId',d.setups[0].id,d.setups.map(s=>[s.id,s.name]))}
+    <p class="muted small">Angekreuzt sind die Völker ohne Setup.</p>
+    <label class="check-item"><input type="checkbox" data-alle=""><span><strong>Alle auswählen</strong></span></label>
+    ${orte.map(liste=>`<div class="check-list beu-ort">
+      ${orte.length>1 ? `<label class="check-item"><input type="checkbox" data-alle="${esc(liste[0].apiaryId)}"><span><strong>${esc(liste[0].apiaryName||'Ohne Standort')}</strong> (alle ${liste.length})</span></label>` : ''}
+      ${liste.map(v=>`<label class="check-item"><input type="checkbox" class="beu-wahl" value="${esc(v.id)}" data-ort="${esc(v.apiaryId)}" ${v.setupId?'':'checked'}><span>${esc(v.name)}${leerQuelle(v.leer)?` <span class="muted small">${esc(leerQuelle(v.leer))}</span>`:''}</span></label>`).join('')}</div>`).join('')}`,
     async(data, close)=>{
-      const v = String(data.leerGewicht||'').trim();
-      if(v && !(parseFloat(v)>0 && parseFloat(v)<200)) return alert('Bitte ein Gewicht zwischen 0 und 200 kg eingeben.');
-      await api('PUT', './api/colonies/'+w.id, {leerGewicht:v});
-      close(); if(nav.view==='waage') renderWaage();
-    });
+      const ids = [...back.querySelectorAll('.beu-wahl:checked')].map(x=>x.value);
+      if(!ids.length) return alert('Bitte mindestens ein Volk auswählen.');
+      if(!setupWechselOk(voelker, ids, data.setupId)) return;
+      await api('POST','./api/colonies/bulk-update',{ids, fields:{setupId:data.setupId}});
+      close(); showToast(ids.length===1?'1 Volk zugewiesen':`${ids.length} Völker zugewiesen`); after();
+    }, null, true);
+  /* Die Haken fuer "alle" zeigen immer, was wirklich angekreuzt ist */
+  const wahl = (ort) => [...back.querySelectorAll('.beu-wahl')].filter(c=>!ort || c.dataset.ort===ort);
+  const abgleichen = () => back.querySelectorAll('[data-alle]').forEach(a=>{
+    const da = wahl(a.dataset.alle), n = da.filter(c=>c.checked).length;
+    a.checked = n>0 && n===da.length; a.indeterminate = n>0 && n<da.length;
+  });
+  back.querySelector('.modal-body').addEventListener('change', (e)=>{
+    if('alle' in e.target.dataset) wahl(e.target.dataset.alle).forEach(c=>c.checked=e.target.checked);
+    abgleichen();
+  });
+  abgleichen();
+}
+
+/* Beute eines Volks: Setup, Abweichungen, Korrekturen mit Begruendung. after(volk) nach dem Speichern */
+async function beuteForm(volkId, after) {
+  const d = await formularDaten(()=>apiGet('./api/beuten'));
+  if(!d) return;
+  const v = d.voelker.find(x=>x.id===volkId);
+  if(!v) return alert('Dieses Volk gibt es nicht mehr.');
+  const setupVon = (id) => d.setups.find(s=>s.id===id);
+  const korrZeile = (k) => `<div class="beu-korr" data-datum="${esc(k.datum||'')}">
+      <select class="inp" aria-label="Richtung"><option value="1">+ schwerer</option><option value="-1" ${parseDecimal(k.kg)<0?'selected':''}>− leichter</option></select>
+      <input class="inp beu-korr-kg" type="text" inputmode="decimal" placeholder="kg" aria-label="Korrektur in kg" value="${k.kg?esc(kgFein(Math.abs(parseDecimal(k.kg)))):''}">
+      <button type="button" class="btn btn-ghost btn-sm beu-korr-weg" aria-label="Korrektur löschen">✕</button>
+      <input class="inp beu-korr-grund" type="text" maxlength="120" placeholder="Begründung, z. B. Stein auf dem Deckel" aria-label="Begründung" value="${esc(k.grund||'')}">
+      <small class="muted">${k.datum?'eingetragen am '+fmtDate(k.datum):''}</small></div>`;
+  const back = openModal('Leergewicht: '+v.name, `
+    ${selectField('Standardsetup','setupId',v.setupId,[['','— keins —'],...d.setups.map(s=>[s.id,s.name])])}
+    <details class="wa-details" id="beu-abw" ${v.beuteTeile.length?'open':''}><summary>Teile nur für dieses Volk anpassen</summary><div id="beu-abw-inhalt"></div></details>
+    <div class="form-section-label" style="margin-top:.8rem">Korrekturen</div>
+    <p class="muted small">Für alles, was das Setup nicht kennt. Jede Korrektur braucht eine Begründung.</p>
+    <div id="beu-korr">${v.korrekturen.map(korrZeile).join('')}</div>
+    <button type="button" class="btn btn-ghost block" id="beu-korr-neu">+ Korrektur</button>
+    <label class="lbl" style="margin-top:.8rem">Leergewicht von Hand (kg)</label>
+    <input class="inp" name="leerGewicht" type="text" inputmode="decimal" placeholder="leer = aus dem Setup berechnen" value="${esc(String(v.leerGewicht).replace('.',','))}">
+    <div class="beu-summe" aria-live="polite"></div>`,
+    async(data, close)=>{
+      const hand = data.leerGewicht.trim();
+      if(hand && !(gewichtOk(hand) && parseDecimal(hand)>0)) return alert('Bitte ein Leergewicht zwischen 0 und 200 kg eingeben.');
+      const korr = korrLesen();
+      if(korr.some(k=>!k.ok)) return alert('Eine Korrektur braucht ein Gewicht größer als 0, höchstens 200 kg.');
+      if(korr.some(k=>!k.grund)) return alert('Bitte jede Korrektur begründen.');
+      const setup = setupVon(data.setupId), teile = anzahlLesen(back,'v');
+      if(setup && !teile.length) return alert('Ohne Teile gibt es kein Leergewicht. Bitte mindestens ein Teil eintragen.');
+      const werte = {setupId:data.setupId, leerGewicht:hand?String(parseDecimal(hand)):'',
+        beuteTeile: setup && !gleicheTeile(teile, setup.teile) ? JSON.stringify(teile) : '',
+        gewichtKorrekturen: korr.length ? JSON.stringify(korr.map(k=>({kg:k.kg, grund:k.grund, datum:k.datum}))) : ''};
+      await api('PUT','./api/colonies/'+v.id, werte);
+      close(); after?.(werte);
+    }, null, true);
+  const korrLesen = () => [...back.querySelectorAll('.beu-korr')].map(z=>{
+    const roh = z.querySelector('.beu-korr-kg').value.trim(), kg = gewichtOk(roh) ? parseDecimal(roh) : 0;
+    return {ok:kg>0, kg:kg*+z.querySelector('select').value, grund:z.querySelector('.beu-korr-grund').value.trim(), datum:z.dataset.datum||todayInput()};
+  });
+  const wahl = back.querySelector('[name=setupId]');
+  const teileZeigen = (liste) => {
+    back.querySelector('#beu-abw').hidden = !wahl.value;
+    back.querySelector('#beu-abw-inhalt').innerHTML = wahl.value ? anzahlTabelle(d.teile, [['v','Anzahl',liste]]) : '';
+  };
+  const rechne = () => {
+    const setup = setupVon(wahl.value), hand = back.querySelector('[name=leerGewicht]').value.trim(), zeilen = [];
+    let summe = null, fehlt = [];
+    if(hand) { if(gewichtOk(hand) && parseDecimal(hand)>0) { summe = parseDecimal(hand); zeilen.push(['Von Hand', KG(summe)+' kg']); } }
+    else if(setup) {
+      const b = teileSumme(anzahlLesen(back,'v'), d.teile), n = v.leer.honigraeume, h = n ? teileSumme(setup.hrTeile, d.teile) : {kg:0, fehlt:[]};
+      fehlt = [...new Set([...b.fehlt, ...h.fehlt])]; summe = b.kg+h.kg*n;
+      zeilen.push(['Beute', b.fehlt.length?fehltText(b.fehlt.length):KG(b.kg)+' kg']);
+      if(n) zeilen.push([n===1?'1 Honigraum':n+' Honigräume', h.fehlt.length?fehltText(h.fehlt.length):KG(h.kg*n)+' kg']);
+    }
+    for(const k of korrLesen()) if(k.ok) zeilen.push([k.grund||'Korrektur', kgDiff(k.kg)+' kg']), summe = summe==null ? null : summe+k.kg;
+    const gesamt = summe!=null && !fehlt.length && summe>0 ? KG(summe)+' kg' : '–';
+    back.querySelector('.beu-summe').innerHTML = zeilen.map(([t,w])=>`<div><span>${esc(t)}</span><span>${w}</span></div>`).join('')
+      + `<div><strong>Leergewicht</strong><strong>${gesamt}</strong></div>${fehlt.length?`<div class="wa-fehler">⚠ Noch nicht gewogen: ${fehlt.map(esc).join(', ')}</div>`:''}`;
+  };
+  back.querySelector('#beu-korr').addEventListener('click', (e)=>{ const weg = e.target.closest('.beu-korr-weg'); if(weg){ weg.closest('.beu-korr').remove(); rechne(); } });
+  back.querySelector('#beu-korr-neu').onclick = () => {
+    back.querySelector('#beu-korr').insertAdjacentHTML('beforeend', korrZeile({}));
+    back.querySelector('.beu-korr:last-child .beu-korr-kg').focus();
+  };
+  wahl.onchange = () => { teileZeigen(wahl.value===v.setupId && v.beuteTeile.length ? v.beuteTeile : setupVon(wahl.value)?.teile||[]); rechne(); };
+  back.querySelector('.modal-body').addEventListener('input', rechne);
+  wahl.onchange();
+}
+/* Zeile in der Stockkarte: Leergewicht und Futter */
+function beuteInfo(id) {
+  apiGet('./api/beuten').then(({voelker})=>{
+    const v=voelker.find(x=>x.id===id), el=document.getElementById('beute-info');
+    if(el) el.textContent = v?.leer.kg==null ? '' : `Leergewicht ${KG(v.leer.kg)} kg`+(v.vorrat!=null?` · Futter${v.gewogen?' am '+fmtDate(v.gewogen):''}: ${vorratText(v)}`:'');
+  }).catch(()=>{});
+}
+/* Futter aus der letzten Wiegung von Hand, z. B. "etwa 8,2 kg" */
+function vorratText(v) {
+  if(v?.vorrat==null) return '';
+  if(v.vorrat<0) return `⚠ ${KG(-v.vorrat)} kg unter dem Leergewicht, bitte prüfen`;
+  return `${v.vorrat<5?'⚠ nur ':''}etwa ${KG(v.vorrat)} kg`;
 }
 
 function zeitraumForm(z) {
@@ -7847,6 +8122,9 @@ async function renderSettings() {
     ${settingsSection('waagen','Stockwaagen',`
       <p class="muted">Eintragen, ändern und löschen: alles auf der Seite „Waagen“.</p>
       <button class="btn btn-ghost block" id="settings-waagen">⚖️ Waagen öffnen</button>`)}
+    ${settingsSection('beuten','Beuten &amp; Gewichte',`
+      <p class="muted">Was wiegen Boden, Zargen, Deckel und Rähmchen? Daraus entstehen Standardsetups und das Leergewicht je Volk.</p>
+      <button class="btn btn-ghost block" id="settings-beuten">📦 Beuten &amp; Gewichte öffnen</button>`)}
     ${settingsSection('trachten','Ernte – Trachten',`
       <p class="muted">Welche Trachten stehen beim Ernte-Erfassen zur Auswahl? Zum Umbenennen antippen.</p>
       <ul class="card-list" id="trachten-list">
@@ -8170,6 +8448,7 @@ async function renderSettings() {
   document.querySelectorAll('[data-edit-apiary]').forEach(li=>{
     li.onclick=()=>apiaryForm(apiaries.find(x=>x.id===li.dataset.editApiary),()=>renderSettings());
   });
+  $('#settings-beuten').onclick=()=>go('beuten',{from:'settings', fromParams:{restoreScrollY:window.scrollY}});
   $('#settings-waagen').onclick=()=>go('waagen',{from:'settings', fromParams:{restoreScrollY:window.scrollY}});
 
   document.getElementById('trachten-add')?.addEventListener('click', ()=>trachtForm(null, ()=>renderSettings()));
