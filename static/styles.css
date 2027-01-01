@@ -391,8 +391,6 @@ textarea.inp{resize:vertical}
 
 /* ---------- Waagen (v1.5) ---------- */
 .scale-link{margin-top:.4rem;display:inline-flex;align-items:center;gap:.3rem}
-.scale-url-preview{font-size:.78rem;color:var(--ink-soft);overflow:hidden;
-  text-overflow:ellipsis;white-space:nowrap;max-width:220px}
 
 /* ---------- v1.6 ---------- */
 /* Version-Tag neben Titel */
@@ -1008,3 +1006,46 @@ body.has-bottom-nav #app{padding-bottom:calc(5.5rem + var(--safe-bottom))}
 /* Honigraum-Angabe bricht um, statt hinter "..." zu verschwinden */
 .card-sub-wrap{white-space:normal}
 .card-sub-wrap .hr-badge{white-space:nowrap; margin-left:0; padding-left:0}
+
+/* ---------- Stockwaagen (v2.9.88) ---------- */
+:root{--wa-gewicht:#b87503; --wa-temp:#2a78d6}
+:root[data-theme="dark"]{--wa-gewicht:#c9901a; --wa-temp:#3987e5}
+@media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){--wa-gewicht:#c9901a; --wa-temp:#3987e5} }
+.wa-card{cursor:pointer}
+.wa-gewicht{font-size:1.5rem; font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap}
+.wa-gewicht small{font-size:.8rem; font-weight:500; color:var(--ink-soft); margin-left:.2rem}
+.wa-zeile{display:flex; flex-wrap:wrap; gap:.1rem .9rem; margin-top:.3rem; font-size:.88rem; color:var(--ink-soft)}
+.wa-zeile strong{color:var(--ink); font-variant-numeric:tabular-nums}
+.wa-fehler{color:var(--danger); font-size:.85rem; margin-top:.3rem}
+.wa-text{white-space:pre-line; overflow-wrap:anywhere}
+.wa-kopf{margin-bottom:.8rem}
+.wa-tabelle .num{text-align:right; font-variant-numeric:tabular-nums}
+.wa-tabelle th small{display:block; font-weight:500; max-width:7rem; overflow:hidden; text-overflow:ellipsis; margin-left:auto}
+.wa-tabelle tr > th:first-child{position:sticky; left:0; z-index:4; text-align:left; background:var(--bg)}
+.wa-tabelle thead tr > th:first-child{z-index:6}
+.wa-tabelle .wa-summe td{font-weight:700; border-bottom:2px solid var(--line)}
+.wa-tabelle .wa-minus{color:var(--danger)}
+.wa-arten{display:grid; grid-template-columns:repeat(4,1fr); gap:.4rem}
+.wa-blaettern{display:flex; align-items:center; justify-content:space-between; margin:.6rem 0}
+.wa-blaettern .btn{min-width:44px; font-size:1.2rem}
+.wa-blaettern .btn:disabled{opacity:.3}
+.wa-kacheln{display:grid; grid-template-columns:repeat(3,1fr); gap:.5rem; margin-bottom:.6rem}
+.wa-kachel{background:var(--surface); border:1px solid var(--line); border-radius:var(--radius); padding:.55rem .6rem; display:flex; flex-direction:column; min-width:0}
+.wa-kachel span,.wa-kachel small{font-size:.76rem; color:var(--ink-soft)}
+.wa-kachel strong{font-size:1.05rem; white-space:nowrap}
+.wa-diagramm{margin:0 0 .6rem; background:var(--surface); border:1px solid var(--line); border-radius:var(--radius); padding:.6rem .4rem .2rem}
+.wa-diagramm figcaption{display:flex; justify-content:space-between; gap:.6rem; padding:0 .4rem; font-size:.85rem; font-weight:650; min-height:1.3rem}
+.wa-diagramm output{font-weight:500; font-variant-numeric:tabular-nums; white-space:nowrap}
+.wa-diagramm svg{display:block; width:100%; height:auto; touch-action:pan-y; cursor:crosshair}
+.wa-diagramm svg:focus:not(:focus-visible){outline:none}
+.wa-diagramm text{font-size:11px; fill:var(--ink-soft); font-variant-numeric:tabular-nums}
+.wa-gitter{stroke:var(--line); stroke-width:1}
+.wa-null{stroke:var(--ink-soft); stroke-width:1}
+.wa-zeiger line{stroke:var(--ink-soft); stroke-width:1}
+.wa-zeiger circle{stroke:var(--surface); stroke-width:2}
+.wa-balken-aktiv{fill:none; stroke:var(--ink); stroke-width:1.5}
+.wa-eingriff{stroke:var(--ink-soft); stroke-width:1; opacity:.5}
+.wa-eingriff-punkt,.wa-legende i{fill:var(--ink); background:var(--ink)}
+.wa-legende{display:flex; align-items:center; gap:.4rem; margin:-.3rem 0 .6rem .4rem; font-size:.78rem; color:var(--ink-soft)}
+.wa-legende i{width:8px; height:8px; border-radius:50%}
+.wa-details summary{cursor:pointer; padding:.5rem .2rem; font-weight:600}

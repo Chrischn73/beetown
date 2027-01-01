@@ -3,8 +3,9 @@
 BeeTown – kleiner Server (nur Python-Standardbibliothek).
 """
 
-import os, re, json, zlib, sqlite3, secrets, mimetypes, hashlib, hmac, html, time, http.cookies, gzip
+import math, os, re, json, zlib, sqlite3, secrets, mimetypes, hashlib, hmac, html, time, http.client, http.cookies, gzip
 import shutil, socket, sys, tempfile, threading, traceback, unicodedata, zipfile
+import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -375,6 +376,7 @@ def landing_port():
 os.makedirs(PHOTO_DIR, exist_ok=True)
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 BACKUP_FOTO_RE = re.compile(r"^photos/[A-Za-z0-9_-]{1,40}\.jpg$")
+BACKUP_MESSWERTE = "waagen/messwerte.jsonl.gz"   # je Zeile [scaleId, ts, ...] wie MESSWERT_SPALTEN
 RESTORE_MAX_BYTES = 4 * 1024**3
 UPLOAD_MAX_BYTES = 25 * 1024**2   # einzelnes Foto bzw. Logo
 ABLEHNEN_LESEN_MAX = 200 * 1024**2  # so viel eines abgelehnten Uploads wird hoechstens verworfen
@@ -529,7 +531,14 @@ SCHEMA = {
         Sp("temper"), Sp("strength"), Sp("food"), Sp("demareeAction"), Sp("entryHrNr"),
         Sp("oxalBlockAction"), Sp("varroaCount"), _int("varroaAnts"), Sp("createdAt"),
     ],
-    "scales": [Sp("id"), Sp("name"), Sp("url"), Sp("notes"), Sp("createdAt")],
+    "scales": [Sp("id"), Sp("name"), Sp("url"), Sp("notes"), Sp("createdAt"),
+               Sp("deletedAt")],  # entfernte Waage: bleibt wegen ihrer Messwerte stehen (seit v2.9.88)
+    # Wann welche Waage unter welchem Volk stand. Volk, Standort und Koenigin stehen als Text
+    # dabei: So stimmt das Archiv auch, wenn es das Volk laengst nicht mehr gibt (seit v2.9.88)
+    "scale_periods": [Sp("id"), Sp("scaleId"), Sp("colonyId"), Sp("colonyName"), Sp("apiaryId"), Sp("apiaryName"),
+                      Sp("queenYear"), Sp("queenNr"), _int("fromTs"), _int("toTs"), Sp("createdAt")],  # toTs 0 = laeuft
+    # Eingriffe geloeschter Voelker, damit man Gewichtsspruenge spaeter noch versteht (seit v2.9.88)
+    "scale_events": [Sp("id"), Sp("colonyId"), Sp("date"), Sp("text"), Sp("createdAt")],
     "trachten": [Sp("id"), Sp("name"), Sp("createdAt")],
     "reminders": [
         Sp("id"), Sp("text"), Sp("apiaryId"), Sp("apiaryName"), Sp("createdAt"), Sp("dueDate"),
@@ -582,15 +591,18 @@ SCHEMA = {
     "feeding_deleted": [Sp("id"), _int("year"), Sp("fuetterType"), Sp("liter", "REAL", "0", "float", 0), Sp("createdAt")],
 }
 # Schreibt nur der Server selbst, kein POST/PUT von aussen
-NUR_SERVER = {"feeding_deleted"}
+NUR_SERVER = {"feeding_deleted", "scale_periods", "scale_events"}
 
 # Spalten, die PUT nie anfasst (zusaetzlich zu id und Altspalten)
 PUT_OHNE = {
+    "scales": {"deletedAt", "createdAt"},
     "colonies": {"archived", "archivedAt", "sortOrder", "createdAt"},  # eigene Endpunkte
     "entries": {"colonyId", "createdAt"},                              # Formular schickt colonyId nicht
     "honey_stir_entries": {"batchId", "createdAt"},
 }
 PUT_OHNE_STANDARD = {"createdAt"}
+# Aenderungen hier koennen bedeuten, dass eine Waage jetzt unter einem anderen Volk steht
+WAAGEN_BEZUG = {"colonies", "apiaries", "scales"}
 # Tabellen, bei denen PUT nur mitgeschickte Felder aendert (sonst: fehlend = Standardwert)
 PUT_TEILWEISE = {"colonies", "entries", "honey_stir_entries", "honey_lots", "honey_fillings"}
 # Tabellen ohne PUT-Endpunkt
@@ -787,8 +799,21 @@ def produkt_standards(name, fehlt):
     return werte
 
 
+# ---------------------------------------------------------------------------
+# Stockwaagen (beelogger, seit v2.9.88): Messwerte stehen nicht in SCHEMA, weil es
+# Hunderttausende werden. Sie gehen deshalb nur ins ZIP-Backup, nicht ins JSON.
+# ---------------------------------------------------------------------------
+# Reihenfolge wie in den Datenzeilen von beelogger_show.php (nach dem Datum)
+MESSWERTE = ("tempHive", "tempOut", "humHive", "humOut", "light", "weight", "battery", "solar",
+             "service", "weightRaw", "aux1", "aux2", "aux3")
+MESSWERT_SPALTEN = ("ts",) + MESSWERTE
+MESSWERTE_SQL = ("CREATE TABLE IF NOT EXISTS scale_readings(scaleId TEXT NOT NULL, ts INTEGER NOT NULL, "
+                 + ", ".join(m + " REAL" for m in MESSWERTE) + ", PRIMARY KEY(scaleId,ts)) WITHOUT ROWID")
+
+
 def init_db():
     con = db()
+    con.execute(MESSWERTE_SQL)
     vorhanden = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     neue_produktspalten = set()
     for tabelle, spalten in SCHEMA.items():
@@ -1001,6 +1026,362 @@ def _fotos_aufraeumen_schleife():
         time.sleep(FOTO_AUFRAEUMEN_INTERVALL_S)
 
 
+# ---------------------------------------------------------------------------
+# Stockwaagen: Abruf der beelogger-Webseite, Archiv und Auswertung (seit v2.9.88)
+# ---------------------------------------------------------------------------
+WAAGEN_INTERVALL_S = 3600
+WAAGEN_TIMEOUT_S = 9            # hoechstens drei Abrufe je Waage, die App wartet 30 s
+WAAGEN_MAX_BYTES = 64 << 20
+WAAGEN_ANSICHTEN = ("week.csv", "month.csv", "beelogger.csv")
+KURZER_ZEITRAUM_S = 3600        # so lange gilt eine Zuordnung als Vertipper
+_waagen_status = {}             # Waagen-ID -> {"zeit","fehler"}, nur im Speicher
+_waagen_lock = threading.Lock()
+WAAGE_ZEILE_RE = re.compile(r'"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d,([^"\\]*)\\n"')
+WAAGE_LABELS_RE = re.compile(r'^\s*labels:\s*(\[.*?\]),\s*$', re.M)
+
+
+def jetzt_ts(): return int(time.time())
+
+
+def waage_adresse(url, ansicht):
+    """Adresse der Waagen-Seite mit der gewuenschten Ansicht (Woche, Monat, Gesamt)."""
+    url = (url or "").strip()
+    if url and "://" not in url: url = "http://" + url
+    teile = urllib.parse.urlsplit(url)
+    if teile.scheme not in ("http", "https") or not teile.hostname:
+        raise ValueError("Keine gültige Adresse eingetragen")
+    pfad = teile.path or "/"
+    if pfad.endswith("/"): pfad += "beelogger_show.php"
+    return urllib.parse.urlunsplit((teile.scheme, teile.netloc, pfad, "csvdatei=" + ansicht, ""))
+
+
+def waage_seite_holen(url):
+    anfrage = urllib.request.Request(url, headers={"User-Agent": "BeeTown"})
+    with urllib.request.urlopen(anfrage, timeout=WAAGEN_TIMEOUT_S) as antwort:
+        daten = antwort.read(WAAGEN_MAX_BYTES + 1)
+    if len(daten) > WAAGEN_MAX_BYTES: raise ValueError("Die Seite der Waage ist zu groß")
+    return daten.decode("utf-8", "replace")
+
+
+def _messwert(text):
+    try: wert = float(text)
+    except ValueError: return None
+    return wert if math.isfinite(wert) else None
+
+
+def waage_seite_lesen(seite):
+    """Messwerte aus dem Quelltext von beelogger_show.php: Liste von Tupeln wie MESSWERT_SPALTEN.
+    Geprueft wird erst der Aufbau. Lieber eine Fehlermeldung als Werte in der falschen Spalte."""
+    m = WAAGE_LABELS_RE.search(seite)
+    if "new Dygraph(" not in seite or not m:
+        raise ValueError("Unter dieser Adresse ist keine beelogger-Waage zu finden")
+    try: namen = json.loads(m.group(1))
+    except ValueError: raise ValueError("Der Aufbau der beelogger-Seite hat sich geändert")
+    if sum("[kg]" in str(n) for n in namen[:9]) > 1:
+        raise ValueError("Das ist die Seite für zwei Waagen. Bitte die Adresse der einzelnen Waage eintragen (…D1_1 oder …D1_2)")
+    einheiten = {2: "[°C]", 6: "[kg]", 7: "[V]", 8: "[V]", 10: "[kg]"}
+    if len(namen) < 14 or any(e not in str(namen[i]) for i, e in einheiten.items()):
+        raise ValueError("Der Aufbau der beelogger-Seite hat sich geändert")
+    zeilen = []
+    spaetestens = jetzt_ts() + 2 * 86400
+    for treffer in WAAGE_ZEILE_RE.finditer(seite):
+        felder = treffer.group(1).split(",")
+        if len(felder) < len(MESSWERTE) + 1 or not felder[-1].isdigit():
+            raise ValueError("Der Aufbau der beelogger-Messwerte hat sich geändert")
+        ts = int(felder[-1])   # echter Unix-Zeitstempel, damit ist die Sommerzeit egal
+        if not 1577836800 <= ts <= spaetestens: continue   # vor 2020: Uhr des Loggers stand
+        zeilen.append((ts,) + tuple(_messwert(f) for f in felder[:len(MESSWERTE)]))
+    return zeilen
+
+
+def messwerte_speichern(con, sid, zeilen):
+    """Liefert die Zahl der neuen Messwerte. Schon vorhandene werden aufgefrischt: Wer auf der
+    beelogger-Seite einen Ausreisser korrigiert, hat ihn damit auch hier berichtigt."""
+    zahl = lambda: con.execute("SELECT COUNT(*) FROM scale_readings WHERE scaleId=?", (sid,)).fetchone()[0]
+    vorher = zahl()
+    con.executemany(f"INSERT OR REPLACE INTO scale_readings(scaleId,{','.join(MESSWERT_SPALTEN)}) "
+                    f"VALUES(?{',?' * len(MESSWERT_SPALTEN)})", ((sid,) + z for z in zeilen))
+    return zahl() - vorher
+
+
+def waage_abrufen(sid, url):
+    """Holt neue Messwerte einer Waage. Reicht die Wochenansicht nicht bis an die gespeicherten
+    Werte heran (BeeTown war lange aus, neue Waage), dann Monat, dann Gesamt."""
+    con = db()
+    try: letzte = con.execute("SELECT MAX(ts) FROM scale_readings WHERE scaleId=?", (sid,)).fetchone()[0]
+    finally: con.close()
+    zeilen = []
+    for ansicht in WAAGEN_ANSICHTEN if letzte else WAAGEN_ANSICHTEN[-1:]:
+        zeilen = waage_seite_lesen(waage_seite_holen(waage_adresse(url, ansicht)))
+        if zeilen and letzte and min(z[0] for z in zeilen) <= letzte: break
+    con = db()
+    try:
+        # Waage waehrend des Abrufs geloescht: nichts mehr ablegen
+        if not con.execute("SELECT 1 FROM scales WHERE id=? AND COALESCE(deletedAt,'')=''", (sid,)).fetchone(): return 0
+        neu = messwerte_speichern(con, sid, zeilen)
+        con.commit()
+        return neu
+    finally: con.close()
+
+
+def waagen_abrufen(nur=None):
+    """Alle Waagen (oder die eine) abrufen. Ein Fehler betrifft nur die jeweilige Waage."""
+    with _waagen_lock:
+        con = db()
+        try:
+            zeitraeume_abgleichen(con); con.commit()
+            waagen = con.execute("SELECT id,url FROM scales WHERE COALESCE(deletedAt,'')=''").fetchall()
+        finally: con.close()
+        neu = 0
+        for w in waagen:
+            if nur not in (None, w["id"]) or not (w["url"] or "").strip(): continue
+            fehler = ""
+            try: neu += waage_abrufen(w["id"], w["url"])
+            except urllib.error.HTTPError as e: fehler = f"Der Waagen-Server meldet Fehler {e.code}"
+            except ValueError as e: fehler = str(e)
+            except (OSError, http.client.HTTPException): fehler = "Der Waagen-Server ist nicht erreichbar"
+            except Exception:
+                traceback.print_exc(file=sys.stderr); fehler = "Unerwarteter Fehler beim Abruf"
+            if fehler and fehler != _waagen_status.get(w["id"], {}).get("fehler"):
+                print(f"Waagen-Abruf {w['id']}: {fehler}", file=sys.stderr, flush=True)
+            _waagen_status[w["id"]] = {"zeit": now_iso(), "fehler": fehler}
+        return neu
+
+
+def _waagen_schleife():
+    while True:
+        try: waagen_abrufen()
+        except Exception: traceback.print_exc(file=sys.stderr)
+        time.sleep(WAAGEN_INTERVALL_S)
+
+
+def zeitraeume_abgleichen(con):
+    """Haelt scale_periods aktuell. Nach jeder Aenderung an Voelkern, Standorten und Waagen
+    aufrufen (vor dem commit). Eine Waage kann unter zwei Voelkern stehen, dann laufen zwei Zeitraeume."""
+    jetzt = jetzt_ts()
+    soll = {(r["scaleId"], r["colonyId"]): dict(r) for r in con.execute("""
+        SELECT s.id AS scaleId,c.id AS colonyId,c.name AS colonyName,c.apiaryId,COALESCE(a.name,'') AS apiaryName,
+               COALESCE(c.queenYear,'') AS queenYear,COALESCE(c.queenNr,'') AS queenNr
+        FROM colonies c JOIN scales s ON s.id=c.scaleId LEFT JOIN apiaries a ON a.id=c.apiaryId
+        WHERE c.archived=0 AND COALESCE(s.deletedAt,'')=''""")}
+    for p in con.execute("SELECT * FROM scale_periods WHERE toTs=0").fetchall():
+        neu = soll.get((p["scaleId"], p["colonyId"]))
+        kurz = jetzt - p["fromTs"] < KURZER_ZEITRAUM_S
+        if neu:
+            andere_koenigin = any(p[k] and p[k] != neu[k] for k in ("queenYear", "queenNr"))
+            if kurz or (p["apiaryId"] == neu["apiaryId"] and not andere_koenigin):
+                del soll[(p["scaleId"], p["colonyId"])]
+                # nur umbenannt oder Angaben ergaenzt: derselbe Zeitraum
+                if any(p[k] != neu[k] for k in neu): zeile_aendern(con, "scale_periods", p["id"], neu)
+                continue
+        elif kurz:
+            con.execute("DELETE FROM scale_periods WHERE id=?", (p["id"],)); continue
+        con.execute("UPDATE scale_periods SET toTs=? WHERE id=?", (jetzt, p["id"]))
+    for neu in soll.values():
+        zeile_einfuegen(con, "scale_periods", {**neu, "id": new_id(), "fromTs": jetzt, "toTs": 0, "createdAt": now_iso()})
+
+
+def eingriff_text(e):
+    """Kurzfassung eines Stockkarten-Eintrags fuer die Gewichtskurve."""
+    try: extra = json.loads(e["obs_extra"] or "{}")
+    except ValueError: extra = {}
+    if not isinstance(extra, dict): extra = {}
+    teile = []
+    if e["type"] and not (e["type"] == "Fütterung" and extra.get("fuetterType")): teile.append(e["type"])
+    if extra.get("fuetterType"):
+        menge = str(extra.get("fuetterMenge") or "").strip()
+        teile.append("Fütterung " + (menge.replace(".", ",") + " L " if menge else "") + str(extra["fuetterType"]))
+    if e["entryHrNr"]: teile.append("Honigraum" + ("" if e["entryHrNr"] == "--" else " " + str(e["entryHrNr"])) + " aufgesetzt")
+    if e["demareeAction"]: teile.append("Demaree")
+    if e["oxalBlockAction"]: teile.append("Oxalsäure")
+    if (e["notes"] or "").strip(): teile.append(e["notes"].strip())
+    return " · ".join(teile) or "Eintrag"
+
+
+def eingriffe_merken(con, cid):
+    """Vor dem Loeschen eines Volks, das auf einer Waage stand: seine Eintraege als Text aufheben."""
+    if not con.execute("SELECT 1 FROM scale_periods WHERE colonyId=?", (cid,)).fetchone(): return
+    for e in con.execute("SELECT * FROM entries WHERE colonyId=?", (cid,)).fetchall():
+        zeile_einfuegen(con, "scale_events", {"id": new_id(), "colonyId": cid, "date": e["date"] or "",
+                                              "text": eingriff_text(e), "createdAt": now_iso()})
+
+
+def _tag(ts): return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+
+
+EINGRIFF_AB_KG = 3.0   # Sprung an einem Tag mit Stockkarten-Eintrag: Eingriff, keine Tracht
+
+
+IMMER = 4102444800     # offenes Ende eines Abschnitts (1.1.2100)
+ZEITRAEUME_SQL = "SELECT p.*,COALESCE(s.name,'') AS scaleName FROM scale_periods p LEFT JOIN scales s ON s.id=p.scaleId "
+
+
+def abschnitte(zeitraeume):
+    """Messreihe eines Volks: [(Waage, von, bis)], zeitlich geordnet. Umzug und neue Koenigin
+    trennen nicht, nur ein Waagenwechsel oder eine Zeit ohne Waage."""
+    teile = []
+    for z in sorted(zeitraeume, key=lambda z: z["fromTs"]):
+        sid, von, bis = z["scaleId"], z["fromTs"], z["toTs"] or IMMER
+        if teile:
+            vsid, vvon, vbis = teile[-1]
+            if vsid == sid and von - vbis <= 120: teile[-1] = (sid, vvon, max(vbis, bis)); continue
+            # von Hand geaendert und ueberlappend: die spaeter aufgestellte Waage gilt
+            if von < vbis: teile[-1] = (vsid, vvon, von)
+        teile.append((sid, von, bis))
+    return teile
+
+
+def tageswerte(con, teile, von, bis, eingriffstage=()):
+    """Je Kalendertag das letzte Gewicht und die Zunahme gegenueber dem Vortag. Abends sind die
+    Flugbienen zu Hause, deshalb Tagesende gegen Tagesende. Fehlt der Vortag, bleibt die Zunahme leer,
+    ebenso am Tag eines Waagenwechsels: zwei Waagen zeigen nie genau dasselbe.
+    eingriff: Honigraum, Ernte oder Futter statt Tracht - die App zaehlt den Tag nicht mit."""
+    erg = []
+    for sid, a, b in teile:
+        vortag = None
+        for z in con.execute("""
+                SELECT date(ts,'unixepoch','localtime') AS tag,MAX(ts) AS ts,weight FROM scale_readings
+                WHERE scaleId=? AND ts>=? AND ts<? AND weight IS NOT NULL GROUP BY tag ORDER BY tag""",
+                (sid, max(a, von - 2 * 86400), min(b, bis))).fetchall():
+            diff = None
+            if vortag and (datetime.fromisoformat(z["tag"]) - datetime.fromisoformat(vortag["tag"])).days == 1:
+                diff = round(z["weight"] - vortag["weight"], 3)
+            if z["tag"] >= _tag(von):
+                if erg and erg[-1]["tag"] == z["tag"]: erg.pop()   # Tag des Waagenwechsels
+                erg.append({"tag": z["tag"], "gewicht": round(z["weight"], 3), "diff": diff, "waage": sid,
+                            "eingriff": diff is not None and abs(diff) >= EINGRIFF_AB_KG and z["tag"] in eingriffstage})
+            vortag = z
+    return erg
+
+
+KURVEN_PUNKTE = 700
+
+
+def messreihe(con, teile, von, bis):
+    """Messwerte fuer die Kurven, bei langen Zeitraeumen zu Mittelwerten zusammengefasst.
+    Zwischen zwei Abschnitten steht ein leerer Punkt, dort reisst die Linie ab."""
+    schritt = max(1, (bis - von) // KURVEN_PUNKTE)
+    punkte = []
+    for sid, a, b in teile:
+        zeilen = con.execute("""
+            SELECT MAX(ts) AS t,AVG(weight) AS g,AVG(tempOut) AS a,AVG(battery) AS b,AVG(solar) AS s
+            FROM scale_readings WHERE scaleId=? AND ts>=? AND ts<? GROUP BY ts/? ORDER BY t""",
+            (sid, max(a, von), min(b, bis), schritt)).fetchall()
+        if zeilen and punkte: punkte.append([max(a, von), None, None, None, None])
+        punkte += [[z["t"]] + [None if z[k] is None else round(z[k], 3) for k in "gabs"] for z in zeilen]
+    return {"schritt": schritt, "punkte": punkte}
+
+
+def letzte_messung(con, teile, bedingung=""):
+    for sid, a, b in reversed(teile):
+        z = con.execute(f"SELECT * FROM scale_readings WHERE scaleId=? AND ts>=? AND ts<? {bedingung} "
+                        "ORDER BY ts DESC LIMIT 1", (sid, a, b)).fetchone()
+        if z: return dict(z)
+    return None
+
+
+def waage_ereignisse(con, zeitraeume, von_tag, bis_tag):
+    """Stockkarten-Eintraege der Voelker, solange sie auf dieser Waage standen."""
+    ereignisse = []
+    for cid in {z["colonyId"] for z in zeitraeume}:
+        name = next(z["colonyName"] for z in zeitraeume if z["colonyId"] == cid)
+        eintraege = [(e["date"], eingriff_text(e)) for e in con.execute(
+            "SELECT * FROM entries WHERE colonyId=? AND substr(date,1,10) BETWEEN ? AND ?", (cid, von_tag, bis_tag))]
+        eintraege += [(e["date"], e["text"]) for e in con.execute(
+            "SELECT * FROM scale_events WHERE colonyId=? AND substr(date,1,10) BETWEEN ? AND ?", (cid, von_tag, bis_tag))]
+        for datum, text in eintraege:
+            if any(z["colonyId"] == cid and _tag(z["fromTs"]) <= datum[:10]
+                   and (not z["toTs"] or datum[:10] <= _tag(z["toTs"])) for z in zeitraeume):
+                ereignisse.append({"tag": datum[:10], "volk": name, "text": text})
+    return sorted(ereignisse, key=lambda e: e["tag"])
+
+
+def waagen_uebersicht(con):
+    """Alle Waagen (Geraete) mit letztem Stand und den Voelkern, die darauf stehen oder standen."""
+    zeitraeume = rows(con, ZEITRAEUME_SQL + "ORDER BY p.fromTs DESC")
+    erg = []
+    for w in rows(con, "SELECT * FROM scales ORDER BY name"):
+        teile, status = [(w["id"], 0, IMMER)], _waagen_status.get(w["id"], {})
+        erg.append({**w, "deletedAt": w["deletedAt"] or "",
+                    "zeitraeume": [z for z in zeitraeume if z["scaleId"] == w["id"]],
+                    "letzter": letzte_messung(con, teile), "gewicht": letzte_messung(con, teile, "AND weight IS NOT NULL"),
+                    "abgerufen": status.get("zeit", ""), "fehler": status.get("fehler", "")})
+    return erg
+
+
+def voelker_uebersicht(con, anzahl_tage=30):
+    """Alle Voelker, die auf einer Waage stehen oder standen, mit den Tageswerten der letzten Tage
+    (heute eingeschlossen). Die Reihe laeuft ueber einen Waagenwechsel hinweg weiter."""
+    jetzt = jetzt_ts()
+    von = int((datetime.combine(datetime.fromtimestamp(jetzt).date(), datetime.min.time())
+               - timedelta(days=anzahl_tage - 1)).timestamp())
+    je_volk = {}
+    for z in rows(con, ZEITRAEUME_SQL + "ORDER BY p.fromTs DESC"): je_volk.setdefault(z["colonyId"], []).append(z)
+    erg = []
+    for cid, zeitraeume in je_volk.items():
+        teile, neu = abschnitte(zeitraeume), zeitraeume[0]
+        offen = next((z for z in zeitraeume if not z["toTs"]), None)
+        letzter = letzte_messung(con, teile)
+        if not offen and not letzter: continue
+        volk = con.execute("SELECT c.name,COALESCE(a.name,'') AS ort FROM colonies c LEFT JOIN apiaries a ON a.id=c.apiaryId "
+                           "WHERE c.id=? AND c.archived=0", (cid,)).fetchone()
+        waage = offen and con.execute("SELECT * FROM scales WHERE id=?", (offen["scaleId"],)).fetchone()
+        eingriffe = {e["tag"] for e in waage_ereignisse(con, zeitraeume, _tag(von), _tag(jetzt))}
+        erg.append({"id": cid, "name": volk["name"] if volk else neu["colonyName"],
+                    "apiaryName": volk["ort"] if volk else neu["apiaryName"],
+                    "scaleId": waage["id"] if waage else "", "scaleName": waage["name"] if waage else "",
+                    "url": waage["url"] if waage else "",
+                    "fehler": _waagen_status.get(waage["id"], {}).get("fehler", "") if waage else "",
+                    "zeitraeume": zeitraeume, "letzter": letzter,
+                    "gewicht": letzte_messung(con, teile, "AND weight IS NOT NULL"),
+                    "tage": tageswerte(con, teile, von, jetzt + 2 * 86400, eingriffe)})
+    return erg
+
+
+def reihe_details(con, teile, zeitraeume, von, bis):
+    ereignisse = waage_ereignisse(con, zeitraeume, _tag(von), _tag(bis - 1))
+    eingriffe = {e["tag"] for e in ereignisse}
+    namen = {z["scaleId"]: z["scaleName"] for z in zeitraeume}
+    for (alt, _, _), (neu, seit, _) in zip(teile, teile[1:]):
+        if alt != neu and von <= seit < bis:
+            ereignisse.append({"tag": _tag(seit), "volk": "", "text": f"Waagenwechsel: {namen[alt]} → {namen[neu]}"})
+    grenzen = [g for g in (con.execute("SELECT MIN(ts),MAX(ts),COUNT(*) FROM scale_readings WHERE scaleId=? AND ts>=? AND ts<?",
+                                       t).fetchone() for t in teile) if g[2]]
+    return {"zeitraeume": zeitraeume, "von": von, "bis": bis,
+            "messwerte": {"von": min((g[0] for g in grenzen), default=None), "bis": max((g[1] for g in grenzen), default=None),
+                          "anzahl": sum(g[2] for g in grenzen)},
+            **messreihe(con, teile, von, bis), "tage": tageswerte(con, teile, von, bis, eingriffe),
+            "ereignisse": sorted(ereignisse, key=lambda e: e["tag"])}
+
+
+WAAGE_CSV_KOPF = ("Datum", "Volk", "Standort", "Königin Jahr", "Königin Nr.", "Waage", "Gewicht kg", "Außentemperatur °C",
+                  "Temperatur Beute °C", "Luftfeuchte außen %", "Luftfeuchte Beute %", "Licht lux", "Akku V", "Solar V",
+                  "Service", "Gewicht unkompensiert kg", "Aux1", "Aux2", "Aux3", "Unix-Zeit")
+WAAGE_CSV_WERTE = ("weight", "tempOut", "tempHive", "humOut", "humHive", "light", "battery", "solar",
+                   "service", "weightRaw", "aux1", "aux2", "aux3")
+
+
+def waage_csv(con, teile, zeitraeume, namen, jahr):
+    """Alle Messwerte eines Jahres mit Volk und Standort, fuer LibreOffice/Excel (Semikolon, Dezimalkomma)."""
+    def text(v):
+        v = str(v or "").replace('"', '""').replace("\r", " ").replace("\n", " ")
+        # Text, der mit = + - @ beginnt, wuerde die Tabellenkalkulation als Formel ausfuehren
+        return '"' + ("'" + v if v[:1] in "=+-@" and v else v) + '"'
+    von, bis = (int(datetime(j, 1, 1).timestamp()) for j in (jahr, jahr + 1))
+    zeitraeume = sorted(zeitraeume, key=lambda p: p["fromTs"])
+    aus = [";".join(WAAGE_CSV_KOPF)]
+    for z in (z for sid, a, b in teile for z in con.execute(
+            "SELECT * FROM scale_readings WHERE scaleId=? AND ts>=? AND ts<? ORDER BY ts", (sid, max(a, von), min(b, bis)))):
+        dran = [p for p in zeitraeume if p["fromTs"] <= z["ts"] and (not p["toTs"] or z["ts"] < p["toTs"])]
+        aus.append(";".join(
+            [datetime.fromtimestamp(z["ts"]).strftime("%d.%m.%Y %H:%M")]
+            + [text(" / ".join(dict.fromkeys(str(p[k] or "") for p in dran))) for k in ("colonyName", "apiaryName", "queenYear", "queenNr")]
+            + [text(namen.get(z["scaleId"]))]
+            + ["" if z[k] is None else f"{z[k]:g}".replace(".", ",") if abs(z[k]) < 1000 else f"{z[k]:.3f}".replace(".", ",")
+               for k in WAAGE_CSV_WERTE] + [str(z["ts"])]))
+    return ("\ufeff" + "\r\n".join(aus) + "\r\n").encode()
+
+
 BLOCK_ERINNERUNG = "🧪 Blockbehandlung fällig"  # wie OXAL_BLOCK_REMINDER_MARKER in app.js
 
 
@@ -1111,6 +1492,7 @@ def futtermengen_merken(con, cid):
 def delete_colony_cascade(con, cid):
     block_erinnerungen_bereinigen(con, cid)
     futtermengen_merken(con, cid)
+    eingriffe_merken(con, cid)
     ids=[]
     for e in con.execute("SELECT photos,photoIds FROM entries WHERE colonyId=?",(cid,)).fetchall():
         ids+=photo_ids(entry_photos(e))
@@ -1618,7 +2000,40 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/feeding_deleted":
                 return self._json(rows(con,"SELECT year,fuetterType,SUM(liter) AS liter FROM feeding_deleted GROUP BY year,fuetterType"))
             if path=="/api/scales":
-                return self._json(rows(con,"SELECT * FROM scales ORDER BY name"))
+                return self._json(rows(con,"SELECT * FROM scales WHERE COALESCE(deletedAt,'')='' ORDER BY name"))
+            if path=="/api/waagen": return self._json(waagen_uebersicht(con))
+            if path=="/api/waagen_voelker":
+                try: tage=min(366,max(1,int((q.get("tage") or ["30"])[0])))
+                except ValueError: return self._err(400,"Ungültiger Zeitraum")
+                return self._json(voelker_uebersicht(con,tage))
+            m=re.match(r"^/api/waagen(_voelker)?/([^/]+?)(/export\.csv)?$",path)
+            if m:
+                rid=m.group(2)
+                zeitraeume=rows(con,ZEITRAEUME_SQL+f"WHERE p.{'colonyId' if m.group(1) else 'scaleId'}=? ORDER BY p.fromTs DESC",(rid,))
+                namen={z["scaleId"]:z["scaleName"] for z in zeitraeume}
+                if m.group(1):   # ein Volk, ueber alle seine Waagen
+                    if not zeitraeume: return self._err(404,"Dieses Volk stand auf keiner Waage")
+                    teile,titel=abschnitte(zeitraeume),zeitraeume[0]["colonyName"]
+                else:
+                    w=con.execute("SELECT * FROM scales WHERE id=?",(rid,)).fetchone()
+                    if not w: return self._err(404,"Diese Waage gibt es nicht (mehr)")
+                    teile,titel,namen=[(rid,0,IMMER)],w["name"] or "",{rid:w["name"]}
+                try:
+                    if m.group(3):
+                        jahr=int((q.get("jahr") or [""])[0])
+                        if not 2020<=jahr<=2100: raise ValueError
+                    else:
+                        von,bis=(int((q.get(k) or [""])[0]) for k in ("von","bis"))
+                        if not 0<=von<bis<=4102444800: raise ValueError
+                except ValueError: return self._err(400,"Ungültiger Zeitraum")
+                if not m.group(3): return self._json(reihe_details(con,teile,zeitraeume,von,bis))
+                daten=waage_csv(con,teile,zeitraeume,namen,jahr)
+                name=re.sub(r"[^A-Za-z0-9_-]+","-",titel).strip("-") or "Messwerte"
+                self.send_response(200)
+                self.send_header("Content-Type","text/csv; charset=utf-8")
+                self.send_header("Content-Disposition",f'attachment; filename="{name}-{jahr}.csv"')
+                self.send_header("Content-Length",str(len(daten)))
+                self.end_headers(); return self.wfile.write(daten)
             if path=="/api/trachten":
                 return self._json(rows(con,"SELECT * FROM trachten ORDER BY name"))
             if path=="/api/settings":
@@ -1706,6 +2121,12 @@ class Handler(BaseHTTPRequestHandler):
             seite=self._rjson().get("html")
             if not isinstance(seite,str) or not seite: raise ValueError("html fehlt")
             return self._json({"pfad":"/druck/"+druckseite_ablegen(seite)})
+        m=re.match(r"^/api/waagen/([^/]+)/abrufen$",path)
+        if m:
+            neu=waagen_abrufen(m.group(1))
+            return self._json({"neu":neu,"fehler":_waagen_status.get(m.group(1),{}).get("fehler","")})
+        m=re.match(r"^/api/waagen_zeitraum/([^/]+)$",path)
+        if m: return self._zeitraum_aendern(m.group(1), self._rjson())
         if path=="/api/abfueller_schluessel":
             # Neuer Schluessel, der alte gilt sofort nicht mehr. Im Klartext gibt es ihn nur in dieser Antwort.
             schluessel=secrets.token_hex(16)
@@ -1765,6 +2186,7 @@ class Handler(BaseHTTPRequestHandler):
                     con.execute("UPDATE colonies SET archived=0,archivedAt=NULL,name=? WHERE id=?",(name,cid))
                     if target: con.execute("UPDATE colonies SET apiaryId=? WHERE id=?",(target,cid))
                     volk_einsortieren(con,cid)
+                zeitraeume_abgleichen(con)
                 con.commit(); return self._json({"ok":True})
 
             # move colony to different apiary
@@ -1790,6 +2212,7 @@ class Handler(BaseHTTPRequestHandler):
                     sql="UPDATE colonies SET "+", ".join(f"{k}=?" for k in sets)+\
                         " WHERE id IN ("+",".join("?"*len(ids))+")"
                     con.execute(sql, list(sets.values())+ids)
+                    zeitraeume_abgleichen(con)
                     con.commit()
                 return self._json({"ok":True})
 
@@ -1853,6 +2276,23 @@ class Handler(BaseHTTPRequestHandler):
             self._err(404,"Not found")
         finally: con.close()
 
+    def _zeitraum_aendern(self, pid, body):
+        """Beginn/Ende von Hand, z. B. wenn die Waage erst Tage spaeter zugeordnet wurde."""
+        von,bis=int(body.get("fromTs") or 0),int(body.get("toTs") or 0)
+        con=db()
+        try:
+            p=con.execute("SELECT * FROM scale_periods WHERE id=?",(pid,)).fetchone()
+            if not p: return self._err(404,NICHT_GEFUNDEN)
+            if von<=0 or von>jetzt_ts() or (p["toTs"] and (bis<=von or bis>jetzt_ts())):
+                return self._err(400,"Der Beginn muss vor dem Ende liegen, beides nicht in der Zukunft")
+            # Das Volk davor auf dieser Waage und die Waage davor unter diesem Volk endeten genau hier:
+            # ihr Ende wandert mit, sonst ueberlappen sich beide
+            con.execute("UPDATE scale_periods SET toTs=? WHERE (scaleId=? OR colonyId=?) AND id<>? AND ABS(toTs-?)<=120 AND fromTs<?",
+                        (von,p["scaleId"],p["colonyId"],pid,p["fromTs"],von))
+            con.execute("UPDATE scale_periods SET fromTs=?,toTs=? WHERE id=?",(von,bis if p["toTs"] else 0,pid))
+            con.commit(); return self._json({"ok":True})
+        finally: con.close()
+
     def _post_zeile(self, tabelle, body):
         """Neuanlage fuer jede Tabelle aus SCHEMA, Sonderfaelle je Tabelle hier.
         Die App schickt in `neueId` eine selbst erzeugte ID mit: Ging nur die
@@ -1903,6 +2343,7 @@ class Handler(BaseHTTPRequestHandler):
                 werte["date"]=datetime.now().strftime("%Y-%m-%d")
             zeile_einfuegen(con, tabelle, werte)
             if tabelle=="colonies" and "sortOrder" not in body: volk_einsortieren(con,rid)
+            if tabelle in WAAGEN_BEZUG: zeitraeume_abgleichen(con)
             if tabelle=="sirup_calc":
                 con.execute("DELETE FROM sirup_calc WHERE id NOT IN (SELECT id FROM sirup_calc ORDER BY createdAt DESC LIMIT 20)")
             con.commit(); return self._json({"id":rid})
@@ -1979,6 +2420,7 @@ class Handler(BaseHTTPRequestHandler):
         if alte_fotos and "photos" in werte:
             neue=photo_ids(body.get("photos",[]))
             delete_photos(con,[p for p in alte_fotos if p not in neue])
+        if tabelle in WAAGEN_BEZUG: zeitraeume_abgleichen(con)
         con.commit(); return True
 
     def api_delete(self, path):
@@ -2009,7 +2451,12 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("DELETE FROM sirup_calc WHERE id=?",(rid,))
             elif kind=="scales":
                 con.execute("UPDATE colonies SET scaleId='' WHERE scaleId=?",(rid,))
-                con.execute("DELETE FROM scales WHERE id=?",(rid,))
+                if con.execute("SELECT 1 FROM scale_readings WHERE scaleId=? LIMIT 1",(rid,)).fetchone():
+                    # Die Messwerte bleiben im Archiv, deshalb auch Name und Zeitraeume der Waage
+                    con.execute("UPDATE scales SET deletedAt=? WHERE id=?",(now_iso(),rid))
+                else:
+                    con.execute("DELETE FROM scale_periods WHERE scaleId=?",(rid,))
+                    con.execute("DELETE FROM scales WHERE id=?",(rid,))
             elif kind=="trachten":
                 con.execute("DELETE FROM trachten WHERE id=?",(rid,))
             elif kind=="honey_stir_batches":
@@ -2035,6 +2482,7 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("DELETE FROM honey_lots WHERE id=?",(rid,))
             elif kind=="honey_fillings":
                 con.execute("DELETE FROM honey_fillings WHERE id=?",(rid,))
+            if kind in WAAGEN_BEZUG: zeitraeume_abgleichen(con)
             con.commit(); self._json({"ok":True})
         finally: con.close()
 
@@ -2071,6 +2519,10 @@ class Handler(BaseHTTPRequestHandler):
                             if BACKUP_FOTO_RE.match("photos/"+name):
                                 # JPEGs sind schon komprimiert - nur ablegen spart CPU auf dem Pi
                                 zf.write(os.path.join(PHOTO_DIR,name),"photos/"+name,compress_type=zipfile.ZIP_STORED)
+                    with zf.open(zipfile.ZipInfo(BACKUP_MESSWERTE),"w",force_zip64=True) as roh, \
+                         gzip.open(roh,"wt",encoding="utf-8") as f:
+                        for z in con.execute(f"SELECT scaleId,{','.join(MESSWERT_SPALTEN)} FROM scale_readings"):
+                            f.write(json.dumps(list(z))+"\n")
                 tmp.seek(0,2); groesse=tmp.tell(); tmp.seek(0)
                 vermerken()
                 self.send_response(200)
@@ -2123,9 +2575,16 @@ class Handler(BaseHTTPRequestHandler):
                         if os.path.exists(ziel+".restore-tmp"): os.remove(ziel+".restore-tmp")
                         defekt+=1; continue
                     os.replace(ziel+".restore-tmp",ziel)
-        con=db()
-        try: return self.api_restore(con,data,defekt)
-        finally: con.close()
+                con=db()
+                try:
+                    if BACKUP_MESSWERTE in zf.namelist():
+                        # erst in api_restore bestaetigt: scheitert dort etwas, bleibt alles beim Alten
+                        con.execute("DELETE FROM scale_readings")
+                        with zf.open(BACKUP_MESSWERTE) as roh, gzip.open(roh,"rt",encoding="utf-8") as f:
+                            con.executemany(f"INSERT OR REPLACE INTO scale_readings(scaleId,{','.join(MESSWERT_SPALTEN)}) "
+                                            f"VALUES(?{',?'*len(MESSWERT_SPALTEN)})",(json.loads(zeile) for zeile in f))
+                    return self.api_restore(con,data,defekt)
+                finally: con.close()
 
     def _backup_daten(self, con):
         return {"app":"imkerei","version":9,
@@ -2145,6 +2604,8 @@ class Handler(BaseHTTPRequestHandler):
              "honey_lots":rows(con,"SELECT * FROM honey_lots"),
              "honey_fillings":rows(con,"SELECT * FROM honey_fillings"),
              "feeding_deleted":rows(con,"SELECT * FROM feeding_deleted"),
+             "scale_periods":rows(con,"SELECT * FROM scale_periods"),
+             "scale_events":rows(con,"SELECT * FROM scale_events"),
              "settings":rows(con,"SELECT * FROM settings")}
 
     def api_restore(self, con, body, fotos_defekt=0):
@@ -2178,6 +2639,7 @@ class Handler(BaseHTTPRequestHandler):
                 (s.get("key",""),s.get("value","")))
         if abfueller:
             con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('abfuellerKey',?)",(abfueller["value"],))
+        zeitraeume_abgleichen(con)   # Backups vor v2.9.88 kennen noch keine Zeitraeume
         con.commit()
         verwaiste_fotos_zurueckholen(referenced_photo_ids(con))
         self._json({"ok":True,"fotosDefekt":fotos_defekt})
@@ -2188,6 +2650,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     init_db()
     threading.Thread(target=_fotos_aufraeumen_schleife, daemon=True, name="fotos-aufraeumen").start()
+    threading.Thread(target=_waagen_schleife, daemon=True, name="waagen-abruf").start()
     httpd = ThreadingHTTPServer((HOST,PORT),Handler)
     print(f"BeeTown-Server läuft auf http://{HOST}:{PORT}  (Daten: {DATA_DIR})")
     try: httpd.serve_forever()

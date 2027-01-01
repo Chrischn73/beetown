@@ -70,7 +70,7 @@ def _fuelle_alle_spalten(con):
 def _dump(con):
     con.row_factory = sqlite3.Row
     return {t: sorted((dict(r) for r in con.execute(f"SELECT * FROM {t}")),
-                      key=lambda d: d.get("id") or d.get("key"))
+                      key=lambda d: d.get("id") or d.get("key") or d["scaleId"])
             for t in _tabellen(con)}
 
 
@@ -79,9 +79,10 @@ def test_restore_uebernimmt_jede_spalte(app, request):
     _fuelle_alle_spalten(con)
     vorher = _dump(con)
     con.close()
-    export = app.request("GET", "/api/backup")[1]
+    # ZIP, weil die Messwerte der Stockwaagen im reinen JSON-Backup absichtlich fehlen
+    export = app.request("GET", "/api/backup?format=zip")[1]
     ziel = request.getfixturevalue("zweite_app")
-    ziel.json("POST", "/api/restore", raw=export)
+    ziel.json("POST", "/api/restore", raw=export, content_type="application/zip")
     con = ziel.db()
     nachher = _dump(con)
     con.close()

@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.87';
+const APP_VERSION = 'v2.9.88';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -104,6 +104,7 @@ const HOME_BTN_CONFIG = [
   {key:'fuetterung',  label:'Fütterung'},
   {key:'lastentries', label:'Verlauf'},
   {key:'varroacount', label:'Varroazählung'},
+  {key:'waagen',      label:'Waagen'},
   {key:'archive',     label:'Archiv'},
   {key:'requeue',     label:'Umweiselung'},
 ];
@@ -141,7 +142,7 @@ const HOME_BTN_ICON = {
   all:'🐝', honey:'🍯', honeystir:'<img src="./icons/ruehren.svg" alt="" style="width:22px;height:22px;object-fit:contain">',
   abfuellung:'🫙', verkauf:'💰', fuetterung:'🍬', lastentries:'🕒',
   varroacount:'<img src="./icons/varroa.png" alt="" style="width:22px;height:22px;object-fit:contain">',
-  archive:'📦', requeue:'⚠', settings:'⚙︎', hilfe:'❓'
+  waagen:'⚖️', archive:'📦', requeue:'⚠', settings:'⚙︎', hilfe:'❓'
 };
 /* Linien-Icons fuer die untere Leiste (stroke=currentColor, damit die aktive Farbe greift) */
 const BAR_ICONS = {
@@ -154,6 +155,7 @@ const BAR_ICONS = {
   fuetterung:'<path d="M12 3.2c3.2 4.1 6 7.3 6 11a6 6 0 01-12 0c0-3.7 2.8-6.9 6-11z"/><path d="M9.3 14.6a2.8 2.8 0 002.7 2.6"/>',
   lastentries:'<path d="M4.5 12a7.5 7.5 0 107.5-7.5 7.6 7.6 0 00-6 3"/><path d="M5.5 3.8v3.9h3.9"/><path d="M12 8v4.3l2.8 1.7"/>',
   varroacount:'<ellipse cx="12" cy="13" rx="5.5" ry="4.6"/><path d="M6.6 11.2L3.2 9.2M6.5 13.8L3 14.9M7.6 16.3l-2.3 2.9M17.4 11.2l3.4-2M17.5 13.8l3.5 1.1M16.4 16.3l2.3 2.9"/><path d="M10 8.7l-.8-2M14 8.7l.8-2"/>',
+  waagen:'<path d="M12 4v16M7.5 20h9M5 7h14"/><path d="M5 7l-2.5 6.5h5zM19 7l-2.5 6.5h5z"/>',
   archive:'<rect x="3.5" y="4" width="17" height="4.5" rx="1.2"/><path d="M5 8.5v9.8A1.7 1.7 0 006.7 20h10.6a1.7 1.7 0 001.7-1.7V8.5"/><path d="M10 12.5h4"/>',
   requeue:'<path d="M4 18.5h16"/><path d="M5.2 15.5L4 7.5l4.8 3.6L12 5l3.2 6.1L20 7.5l-1.2 8z"/>',
   settings:'<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.1"/><circle cx="9" cy="17" r="2.1"/>',
@@ -1685,7 +1687,7 @@ function go(view, params={}) {
 /* Zusaetzliche Ansichten, in denen ein Leisten-Button als "aktiv" gilt */
 const BAR_ACTIVE_EXTRA = {
   varroacount:['varroahistory'], honeystir:['honeystirbatch'], abfuellung:['abfuelllos'],
-  fuetterung:['sirupcalc','fuetterungsvorschlag']
+  fuetterung:['sirupcalc','fuetterungsvorschlag'], waagen:['waage']
 };
 function homeBtnLabel(key) {
   const c = HOME_BTN_SIZE_CONFIG.find(x => x.key===key);
@@ -1794,6 +1796,8 @@ async function render() {
     if(nav.view==='abfuelllos') return await renderAbfuellLos();
     if(nav.view==='verkauf') return await renderVerkauf();
     if(nav.view==='requeue') return await renderRequeue();
+    if(nav.view==='waagen') return await renderWaagen();
+    if(nav.view==='waage') return await renderWaage();
   } catch(e) {
     if(renderNr!==_renderNr) return; // Fehler einer schon verlassenen Ansicht
     app.innerHTML=`<div class="banner-error">${esc(e.message)}
@@ -1806,7 +1810,8 @@ backBtn.addEventListener('click',()=>{
   if(nav.view==='colony'){ go('colonies',{apiaryId:nav.apiaryId,restoreScrollY:nav.backScrollY}); return; }
   if(nav.view==='honeystirbatch'){ go('honeystir'); return; }
   if(nav.view==='abfuelllos'){ go('abfuellung'); return; }
-  if(['colonies','settings','archive','all','honey','honeystir','abfuellung','verkauf','fuetterung','gewicht','lastentries','varroacount','varroahistory','sirupcalc','fuetterungsvorschlag','requeue'].includes(nav.view)) go('apiaries');
+  if(nav.view==='waage'){ go('waagen'); return; }
+  if(['waagen','colonies','settings','archive','all','honey','honeystir','abfuellung','verkauf','fuetterung','gewicht','lastentries','varroacount','varroahistory','sirupcalc','fuetterungsvorschlag','requeue'].includes(nav.view)) go('apiaries');
 });
 
 /* Update-Hinweis im Header (Setup-Portal installiert - Pi ODER
@@ -2014,6 +2019,7 @@ async function renderApiaries() {
       <button class="btn btn-ghost home-btn ${homeBtnHidden('fuetterung')}" id="open-fuetterung" style="${homeBtnSizeVars('fuetterung')}${homeBtnColorStyle('fuetterung')}"><span class="home-btn-icon">🍬</span>${homeBtnLabelHTML('fuetterung','Fütterung')}</button>
       <button class="btn btn-ghost home-btn ${homeBtnHidden('lastentries')}" id="open-lastentries" title="Verlauf" style="${homeBtnSizeVars('lastentries')}${homeBtnColorStyle('lastentries')}"><span class="home-btn-icon">🕒</span>${homeBtnLabelHTML('lastentries','Verlauf')}</button>
       <button class="btn btn-ghost home-btn ${homeBtnHidden('varroacount')}" id="open-varroacount" title="Varroa Zählung" style="${homeBtnSizeVars('varroacount')}${homeBtnColorStyle('varroacount')}"><span class="home-btn-icon"><img src="./icons/varroa.png" alt="" style="width:22px;height:22px;object-fit:contain"></span>${homeBtnLabelHTML('varroacount','Varroazählung')}</button>
+      <button class="btn btn-ghost home-btn ${homeBtnHidden('waagen')}" id="open-waagen" title="Stockwaagen" style="${homeBtnSizeVars('waagen')}${homeBtnColorStyle('waagen')}"><span class="home-btn-icon">⚖️</span>${homeBtnLabelHTML('waagen','Waagen')}</button>
       <button class="btn btn-ghost home-btn ${homeBtnHidden('archive')}" id="open-archive" style="${homeBtnSizeVars('archive')}${homeBtnColorStyle('archive')}"><span class="home-btn-icon">📦</span>${homeBtnLabelHTML('archive','Archiv')}</button>
       <button class="btn btn-ghost home-btn ${homeBtnHidden('requeue')}" id="open-requeue" title="Umweiselung" style="${homeBtnSizeVars('requeue')}${homeBtnColorStyle('requeue')}"><span class="home-btn-icon">⚠</span>${homeBtnLabelHTML('requeue','Umweiselung')}</button>
       <button class="btn btn-ghost home-btn ${homeBtnHidden('settings')}" id="open-settings" title="Einstellungen" style="${homeBtnSizeVars('settings')}${homeBtnColorStyle('settings')}"><span class="home-btn-icon">⚙︎</span>${homeBtnLabelHTML('settings','Einstellungen')}</button>
@@ -2160,6 +2166,7 @@ async function renderApiaries() {
   $('#open-fuetterung').onclick=()=>go('fuetterung');
   $('#open-lastentries').onclick=()=>go('lastentries');
   $('#open-varroacount').onclick=()=>go('varroacount');
+  $('#open-waagen').onclick=()=>go('waagen');
   $('#open-archive').onclick=()=>go('archive');
   $('#open-requeue').onclick=()=>go('requeue');
   $('#open-settings').onclick=()=>go('settings');
@@ -2875,6 +2882,7 @@ async function colonyForm(apiaryId, existing) {
       if(data.oxalBlockStage && !data.oxalBlockLastAt) data.oxalBlockLastAt = data.oxalBlockStartAt;
       /* Stufe geleert: Der Block ist zurueckgenommen, seine Daten gehoeren dazu */
       if(!data.oxalBlockStage && existing?.oxalBlockStage) data.oxalBlockStartAt = data.oxalBlockLastAt = '';
+      if(data.scaleId && data.scaleId!==existing?.scaleId) await waageUmhaengen(data.scaleId, existing?.id, scales);
       if(existing){
         // existing als Basis – verhindert dass Felder wie requeueFlag etc. verloren gehen
         const payload = {...existing, ...data};
@@ -2983,7 +2991,7 @@ async function renderColony() {
   let scaleLink='';
   if(colony.scaleId){
     const scale=scales.find((s)=>s.id===colony.scaleId);
-    if(scale&&safeHttpUrl(scale.url)) scaleLink=`<a class="btn btn-ghost btn-sm scale-link" href="${esc(safeHttpUrl(scale.url))}" target="_blank" rel="noopener">⚖️ ${esc(scale.name)}</a>`;
+    if(scale) scaleLink=`<button type="button" class="btn btn-ghost btn-sm scale-link" id="open-waage">⚖️ ${esc(scale.name)}</button>`;
   }
 
   app.innerHTML=`
@@ -3055,6 +3063,8 @@ async function renderColony() {
     const block = document.getElementById('umlarv-info-block');
     if (block) block.innerHTML = umlarvInfo(colony, settings);
   }).catch(()=>{});
+  const waageBtn=$('#open-waage');
+  if(waageBtn) waageBtn.onclick=()=>waageOeffnen({volkId:colony.id}, 'colony', {backScrollY:nav.backScrollY, from:nav.from, fromParams:nav.fromParams, restoreScrollY:window.scrollY});
   if(!isArchived){
     $('#edit-colony').onclick=()=>colonyForm(colony.apiaryId,colony);
     $('#add-entry').onclick=()=>entryForm(colony.id,null,colony,entries);
@@ -7306,6 +7316,360 @@ function printKostenList(filtered, wj, sum){
 }
 
 /* ---------- Archiv ---------- */
+/* ============================================================
+   Stockwaagen (seit v2.9.88)
+   ============================================================ */
+const KG = (v, stellen=1) => v==null ? '–' : v.toLocaleString('de-DE', {minimumFractionDigits:stellen, maximumFractionDigits:stellen});
+/* Zuwachs mit Vorzeichen (echtes Minus), Kleinkram unter der Anzeigegenauigkeit ist ±0 */
+function kgDiff(v, stellen=1) {
+  if(v==null) return '–';
+  const r = Number(v.toFixed(stellen));
+  return (r>0?'+':r<0?'−':'±') + KG(Math.abs(r), stellen);
+}
+const tagVon = (iso) => new Date(iso+'T12:00:00');
+const isoTag = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+const tagKurz = (iso) => tagVon(iso).toLocaleDateString('de-DE', {weekday:'short', day:'2-digit', month:'2-digit'});
+const tsText = (ts) => fmtDateTime(new Date(ts*1000).toISOString());
+/* Tage mit Eingriff (Ernte, Honigraum, Futter) zaehlen nicht als Zuwachs */
+const tageSumme = (tage) => { const w = tage.filter(t=>t.diff!=null && !t.eingriff); return w.length ? w.reduce((x,t)=>x+t.diff, 0) : null; };
+/* Volk und Standort, die gerade auf der Waage stehen */
+const waageVoelker = (w) => w.zeitraeume.filter(z=>!z.toTs);
+const waageVolkText = (w) => waageVoelker(w).map(z=>[z.colonyName, z.apiaryName].filter(Boolean).join(' · ')).join(' / ');
+
+async function waageAbrufen(id) {
+  try {
+    const r = await api('POST', `./api/waagen/${id}/abrufen`, {});
+    showToast(r.fehler ? '⚠ '+r.fehler : (r.neu ? `⚖️ ${r.neu} neue Messwerte` : '⚖️ Keine neuen Messwerte'), r.fehler?6000:3000);
+    return r;
+  } catch(e) { showToast('⚠ '+e.message, 6000); return {neu:0, fehler:e.message}; }
+}
+
+/* Waage wird einem Volk zugeordnet, haengt aber noch an einem anderen: meist ist sie umgezogen */
+async function waageUmhaengen(scaleId, eigeneId, scales) {
+  const andere = (await apiGet('./api/colonies?alle=1')).filter(c=>c.scaleId===scaleId && c.id!==eigeneId);
+  if(!andere.length) return;
+  const name = scales.find(s=>s.id===scaleId)?.name || 'Die Waage';
+  if(!confirm(`„${name}“ ist noch zugeordnet: ${andere.map(c=>`${c.name} (${c.apiaryName})`).join(', ')}.\n\nOK = dort entfernen (Waage ist umgezogen)\nAbbrechen = bei beiden lassen`)) return;
+  for(const c of andere) await putColony(c, {...c, scaleId:''});
+}
+
+/* ---------- Uebersicht: Voelker auf Waagen, darunter die Geraete ---------- */
+let waagenTage = 14;
+const EINGRIFF_HINWEIS = '* Sprung ab 3 kg an einem Tag mit Stockkarten-Eintrag (Ernte, Honigraum, Futter): zählt nicht in Summe und Zuwachs.';
+async function renderWaagen() {
+  const veraltet = ansichtBeginnt();
+  setHeader('Waagen', true);
+  const [waagen, voelker] = await Promise.all([apiGet('./api/waagen'), apiGet('./api/waagen_voelker?tage=' + Math.max(8, waagenTage))]);
+  if(veraltet()) return;
+  voelker.sort((a,b)=>a.name.localeCompare(b.name,'de',{numeric:true}) || a.apiaryName.localeCompare(b.apiaryName,'de'));
+  const aktiv = waagen.filter(w=>!w.deletedAt), frueher = waagen.filter(w=>w.deletedAt);
+  const drauf = voelker.filter(v=>v.scaleId), ehemals = voelker.filter(v=>!v.scaleId);
+  const heuteIso = isoTag(new Date());
+  const abIso = (n) => { const d = new Date(); d.setDate(d.getDate()-n+1); return isoTag(d); };
+  const standText = (x) => `<div class="muted small">zuletzt ${tsText(x.letzter.ts)}${x.letzter.weight==null?' · Waage leer':''}</div>`;
+  const gewicht = (x) => `<div class="wa-gewicht">${x.gewicht && x.letzter.weight!=null ? `${KG(x.gewicht.weight)}<small>kg</small>` : '–'}</div>`;
+
+  const volkKarte = (v) => {
+    const mit = drauf.filter(x=>v.scaleId && x.scaleId===v.scaleId && x.id!==v.id).map(x=>x.name).join(', ');
+    return `<li class="card wa-card" data-volk="${esc(v.id)}" role="button" tabindex="0">
+      <div class="card-main">
+        <div class="card-title">${esc(v.name)}</div>
+        <div class="card-sub card-sub-wrap">${[v.apiaryName, v.scaleName && '⚖️ '+v.scaleName].filter(Boolean).map(esc).join(' · ')}${mit?` (zusammen mit ${esc(mit)})`:''}</div>
+        ${v.scaleId && v.letzter ? `<div class="wa-zeile"><span>heute <strong>${kgDiff(v.tage.find(t=>t.tag===heuteIso)?.diff)}</strong></span><span>7 Tage <strong>${kgDiff(tageSumme(v.tage.filter(t=>t.tag>=abIso(7))))}</strong></span></div>` : ''}
+        ${v.letzter ? standText(v) : '<div class="muted small">Noch keine Messwerte</div>'}
+        ${v.fehler ? `<div class="wa-fehler">⚠ ${esc(v.fehler)}</div>` : ''}
+      </div>${v.scaleId ? gewicht(v) : ''}</li>`;
+  };
+  const waageKarte = (w) => `<li class="card wa-card" data-waage="${esc(w.id)}" role="button" tabindex="0">
+      <div class="card-main">
+        <div class="card-title">${esc(w.name)}</div>
+        <div class="card-sub card-sub-wrap">${esc(waageVolkText(w) || (w.deletedAt ? 'entfernt am '+fmtDate(w.deletedAt) : 'keinem Volk zugeordnet'))}</div>
+        ${w.letzter ? `<div class="wa-zeile"><span>Akku <strong>${KG(w.letzter.battery,2)} V</strong></span></div>${standText(w)}`
+          : `<div class="muted small">${w.url ? 'Noch keine Messwerte' : 'Keine Adresse eingetragen'}</div>`}
+        ${w.fehler ? `<div class="wa-fehler">⚠ ${esc(w.fehler)}</div>` : ''}
+      </div>${w.deletedAt ? '' : gewicht(w)}</li>`;
+
+  /* Taeglicher Zuwachs: eine Zeile je Tag, eine Spalte je Volk. Ein Waagenwechsel aendert die Spalte nicht */
+  const tabelle = () => {
+    const tage = Array.from({length:waagenTage}, (_,i)=>{ const d=new Date(); d.setDate(d.getDate()-i); return isoTag(d); });
+    const mit = voelker.filter(v=>v.scaleId ? v.gewicht : v.tage.some(t=>t.tag>=tage[tage.length-1]));
+    if(!mit.length) return '';
+    const wert = mit.map(v=>new Map(v.tage.map(t=>[t.tag, t])));
+    const zahl = (t) => t && !t.eingriff ? t.diff : null;
+    const zelle = (v) => `<td class="num${v!=null&&v<=-0.5?' wa-minus':''}">${kgDiff(v)}</td>`;
+    const zusammen = (werte) => { const da=werte.filter(v=>v!=null); return da.length ? da.reduce((a,b)=>a+b,0) : null; };
+    /* Zwei Voelker auf einer Waage: ihr gemeinsames Gewicht zaehlt in "Alle" nur einmal */
+    const alle = (z) => zusammen([...new Map(z.filter(Boolean).map(t=>[t.waage, zahl(t)])).values()]);
+    const zeilen = tage.map(t=>wert.map(m=>m.get(t)));
+    const viele = mit.length>1;
+    return `<h2 class="section-h">Täglicher Zuwachs (kg)</h2>
+      <select class="inp" id="wa-tage" aria-label="Zeitraum">${[7,14,30,90].map(n=>`<option value="${n}" ${n===waagenTage?'selected':''}>letzte ${n} Tage</option>`).join('')}</select>
+      <div class="table-wrap"><table class="data-table data-table-compact wa-tabelle">
+        <thead><tr><th>Tag</th>${mit.map(v=>`<th class="num">${esc(v.name)}<small>${esc(v.apiaryName||'–')}</small></th>`).join('')}${viele?'<th class="num">Alle</th>':''}</tr></thead>
+        <tbody>
+          <tr class="wa-summe"><th scope="row">Summe</th>${wert.map(m=>zelle(zusammen(tage.map(t=>zahl(m.get(t)))))).join('')}${viele?zelle(zusammen(zeilen.map(alle))):''}</tr>
+          ${zeilen.map((z,i)=>`<tr><th scope="row">${tage[i]===heuteIso?'heute':tagKurz(tage[i])}</th>${z.map(t=>t?.eingriff?`<td class="num muted">${kgDiff(t.diff)}*</td>`:zelle(t?.diff)).join('')}${viele?zelle(alle(z)):''}</tr>`).join('')}
+        </tbody></table></div>
+      <p class="muted small">Letztes Gewicht des Tages minus letztes Gewicht des Vortags. „–“: an einem der beiden Tage fehlt das Gewicht, oder die Waage wurde gewechselt.${zeilen.flat().some(t=>t?.eingriff)?' '+EINGRIFF_HINWEIS:''}</p>`;
+  };
+
+  const liste = (titel, karten) => karten.length ? `<h2 class="section-h">${titel}</h2><ul class="card-list">${karten.join('')}</ul>` : '';
+  app.innerHTML = `
+    ${aktiv.some(w=>w.url)?'<div class="toolbar"><button class="btn btn-ghost" id="wa-abrufen">↻ Jetzt abrufen</button></div>':''}
+    ${tabelle()}
+    ${liste('Völker auf Waagen', drauf.map(volkKarte))}
+    ${aktiv.length && !drauf.length ? '<p class="muted">Noch kein Volk steht auf einer Waage. Die Waage wählst du beim Volk unter „Bearbeiten“ aus.</p>' : ''}
+    ${liste('Früher auf einer Waage', ehemals.map(volkKarte))}
+    ${liste('Waagen', aktiv.map(waageKarte)) || emptyState('Noch keine Waagen','Trage deine erste beelogger-Waage ein.')}
+    <button class="btn btn-ghost block" id="wa-neu">+ Waage</button>
+    ${liste('Frühere Waagen', frueher.map(waageKarte))}`;
+
+  $('#wa-neu').onclick = () => scaleForm(null, ()=>{ if(nav.view==='waagen') renderWaagen(); });
+  const ab = $('#wa-abrufen');
+  if(ab) ab.onclick = async () => {
+    ab.disabled = true;
+    let neu = 0; const fehler = [];
+    for(const w of aktiv.filter(w=>w.url)) {
+      try { const r = await api('POST', `./api/waagen/${w.id}/abrufen`, {}); neu += r.neu; if(r.fehler) fehler.push(w.name); }
+      catch(_) { fehler.push(w.name); }
+    }
+    showToast(`⚖️ ${neu} neue Messwerte${fehler.length?` · ⚠ Fehler bei ${fehler.join(', ')}`:''}`, fehler.length?6000:3000);
+    if(nav.view==='waagen') renderWaagen();
+  };
+  const sel = $('#wa-tage');
+  if(sel) sel.onchange = () => { waagenTage = +sel.value; renderWaagen(); };
+  app.querySelectorAll('.wa-card').forEach(el=>{
+    const auf = () => waageOeffnen({volkId:el.dataset.volk, waageId:el.dataset.waage}, 'waagen', {from:nav.from, fromParams:nav.fromParams, restoreScrollY:window.scrollY});
+    el.onclick = auf;
+    el.onkeydown = (e) => { if(e.key==='Enter'||e.key===' '){ e.preventDefault(); auf(); } };
+  });
+}
+/* Kurven eines Volks (volkId) oder eines Geraets (waageId) */
+function waageOeffnen(ziel, from, fromParams) {
+  go('waage', {volkId:undefined, waageId:undefined, ...ziel, waageArt:undefined, waageVersatz:undefined, from, fromParams});
+}
+
+/* ---------- Kurven: ein Volk ueber alle seine Waagen oder ein einzelnes Geraet ---------- */
+const WAAGE_ARTEN = [['woche','Woche'],['monat','Monat'],['saison','Saison'],['jahr','Jahr']];
+/* Zeitraum als [von, bis) in Sekunden; versatz 0 = laufender, 1 = davor ... */
+function waageZeitraum(art, versatz) {
+  const h = new Date(), j = h.getFullYear();
+  const datum = { woche: [new Date(j,h.getMonth(),h.getDate()-6-7*versatz), new Date(j,h.getMonth(),h.getDate()+1-7*versatz)],
+    monat: [new Date(j,h.getMonth()-versatz,1), new Date(j,h.getMonth()-versatz+1,1)],
+    saison: [new Date(j-versatz,2,1), new Date(j-versatz,9,1)],
+    jahr: [new Date(j-versatz,0,1), new Date(j-versatz+1,0,1)] }[art];
+  const [a, b] = datum, letzter = new Date(b.getTime()-3600000);
+  const text = art==='jahr' ? String(a.getFullYear()) : art==='saison' ? 'März – Sept. '+a.getFullYear()
+    : art==='monat' ? a.toLocaleDateString('de-DE',{month:'long',year:'numeric'})
+    : `${fmtDateShort(a)} – ${fmtDate(letzter)}`;
+  return {von:a.getTime()/1000, bis:b.getTime()/1000, text};
+}
+/* Der juengste Zeitraum, in dem es Messwerte gibt */
+function waageVersatzFuer(art, ts) {
+  for(let v=0; v<600; v++) if(waageZeitraum(art, v).von<=ts) return v;
+  return 0;
+}
+
+async function renderWaage() {
+  const veraltet = ansichtBeginnt();
+  setHeader('Waage', true);
+  const volk = !!nav.volkId, pfad = volk ? './api/waagen_voelker' : './api/waagen';
+  const alle = await apiGet(pfad + (volk?'?tage=1':''));
+  if(veraltet()) return;
+  const w = alle.find(x=>x.id===(nav.volkId||nav.waageId));
+  if(!w) { app.innerHTML = volk ? emptyState('Noch keine Messwerte','Dieses Volk steht auf keiner Waage.') : emptyState('Waage nicht gefunden','Sie wurde inzwischen gelöscht.'); return; }
+  const art = nav.waageArt || 'woche';
+  const versatz = nav.waageVersatz ?? (w.letzter ? waageVersatzFuer(art, w.letzter.ts) : 0);
+  const zr = waageZeitraum(art, versatz);
+  const d = await apiGet(`${pfad}/${w.id}?von=${zr.von}&bis=${zr.bis}`);
+  if(veraltet()) return;
+  setHeader(w.name, true);
+
+  const zeige = (a, v) => { nav.waageArt=a; nav.waageVersatz=v; renderWaage(); };
+  const gewichte = d.punkte.filter(p=>p[1]!=null);
+  const zuwachs = tageSumme(d.tage);
+  const beste = d.tage.filter(t=>t.diff!=null && !t.eingriff).sort((a,b)=>b.diff-a.diff)[0];
+  const kachel = (titel, wert, zusatz='') => `<div class="wa-kachel"><span>${titel}</span><strong>${wert}</strong><small>${zusatz}</small></div>`;
+  const jahre = [];
+  if(d.messwerte.anzahl) for(let j=new Date(d.messwerte.bis*1000).getFullYear(); j>=new Date(d.messwerte.von*1000).getFullYear(); j--) jahre.push(j);
+  const letztes = d.tage[d.tage.length-1];
+
+  app.innerHTML = `
+    <div class="card wa-kopf"><div class="card-main">
+      <div class="card-title">${esc(volk ? [w.apiaryName, w.scaleName ? '⚖️ '+w.scaleName : 'zurzeit ohne Waage'].filter(Boolean).join(' · ') : waageVolkText(w) || (w.deletedAt?'Entfernte Waage':'Keinem Volk zugeordnet'))}</div>
+      <div class="muted small">${w.letzter?'zuletzt '+tsText(w.letzter.ts)+(w.letzter.weight==null?' · Waage leer':''):'Noch keine Messwerte'}</div>
+      ${w.fehler?`<div class="wa-fehler">⚠ ${esc(w.fehler)}</div>`:''}
+    </div>${volk||w.deletedAt?'':'<button class="btn btn-ghost btn-sm" id="wa-bearbeiten">Bearbeiten</button>'}</div>
+    <div class="wa-arten" role="group" aria-label="Zeitraum">${WAAGE_ARTEN.map(([k,t])=>`<button class="btn btn-sm ${k===art?'btn-primary':'btn-ghost'}" data-art="${k}" aria-pressed="${k===art}">${t}</button>`).join('')}</div>
+    <div class="wa-blaettern">
+      <button class="btn btn-ghost btn-sm" id="wa-zurueck" aria-label="Früher">‹</button>
+      <strong>${zr.text}</strong>
+      <button class="btn btn-ghost btn-sm" id="wa-vor" aria-label="Später" ${versatz<=0?'disabled':''}>›</button>
+    </div>
+    ${d.punkte.length ? `
+      <div class="wa-kacheln">
+        ${kachel('Zuwachs', kgDiff(zuwachs)+' kg', 'ohne Eingriffe')}
+        ${kachel('Bester Tag', beste&&beste.diff>0 ? kgDiff(beste.diff)+' kg' : '–', beste&&beste.diff>0 ? tagKurz(beste.tag) : '')}
+        ${kachel('Gewicht', letztes?KG(letztes.gewicht)+' kg':'–', letztes?tagKurz(letztes.tag):'')}
+      </div>
+      <div id="wa-k-gewicht"></div><div id="wa-k-tage"></div><div id="wa-k-temp"></div><div id="wa-k-akku"></div>
+      ${d.tage.length?`<details class="wa-details"><summary>Tageswerte als Tabelle</summary>
+        <div class="table-wrap"><table class="data-table data-table-compact wa-tabelle"><thead><tr><th>Tag</th><th class="num">Gewicht kg</th><th class="num">Zuwachs kg</th></tr></thead>
+        <tbody>${[...d.tage].reverse().map(t=>`<tr><th scope="row">${tagKurz(t.tag)}</th><td class="num">${KG(t.gewicht,2)}</td><td class="num${t.eingriff?' muted':t.diff<=-0.5?' wa-minus':''}">${kgDiff(t.diff,2)}${t.eingriff?'*':''}</td></tr>`).join('')}</tbody></table></div>${d.tage.some(t=>t.eingriff)?`<p class="muted small">${EINGRIFF_HINWEIS}</p>`:''}</details>`:''}`
+      : emptyState('Keine Messwerte','In diesem Zeitraum wurde nichts gemeldet.')}
+    ${d.ereignisse.length ? `<h2 class="section-h">Eingriffe im Zeitraum</h2>
+      <ul class="card-list">${[...d.ereignisse].reverse().map(e=>`<li class="card"><div class="card-main"><div class="muted small">${tagKurz(e.tag)}${!volk&&e.volk?' · '+esc(e.volk):''}</div><div class="wa-text">${esc(e.text)}</div></div></li>`).join('')}</ul>` : ''}
+    <h2 class="section-h">${volk?'Waagen dieses Volks':'Völker auf dieser Waage'}</h2>
+    ${d.zeitraeume.length ? `<ul class="card-list">${d.zeitraeume.map(z=>`<li class="card"><div class="card-main">
+        <div class="card-title">${esc(volk ? z.scaleName : z.colonyName)}</div>
+        <div class="card-sub card-sub-wrap">${esc(z.apiaryName||'–')}${z.queenYear?` · Kö ${esc(z.queenYear)}${z.queenNr?' Nr. '+esc(z.queenNr):''}`:''}</div>
+        <div class="muted small">${tsText(z.fromTs)} – ${z.toTs?tsText(z.toTs):'heute'}</div></div>
+        <button class="btn btn-ghost btn-sm" data-zeitraum="${esc(z.id)}">Ändern</button></li>`).join('')}</ul>`
+      : '<p class="muted small">Noch keins. Die Waage wählst du beim Volk unter „Bearbeiten“ aus.</p>'}
+    ${jahre.length?`<h2 class="section-h">Archiv</h2>
+      <p class="muted small">${d.messwerte.anzahl.toLocaleString('de-DE')} Messwerte seit ${tsText(d.messwerte.von)}. Export mit Volk, Standort und Waage für LibreOffice/Excel:</p>
+      <div class="toolbar">${jahre.map(j=>`<a class="btn btn-ghost btn-sm" href="${pfad}/${esc(w.id)}/export.csv?jahr=${j}" download>⬇ ${j} (.csv)</a>`).join('')}</div>`:''}
+    ${safeHttpUrl(w.url)?`<a class="btn btn-ghost block" href="${esc(safeHttpUrl(w.url))}" target="_blank" rel="noopener">beelogger-Seite öffnen ↗</a>`:''}`;
+
+  if(d.punkte.length) {
+    /* Ueber Monate verschmiert der Tagesgang Temperatur und Akku zu einem Balken: dort Tagesmittel */
+    const lang = art==='saison' || art==='jahr';
+    const reihe = (nr) => {
+      if(!lang) return d.punkte.map(p=>[p[0],p[nr]]);
+      const m = new Map();
+      for(const p of d.punkte) if(p[nr]!=null) { const t=isoTag(new Date(p[0]*1000)); (m.get(t)||m.set(t,[]).get(t)).push(p[nr]); }
+      return [...m].map(([t,w])=>[tagVon(t)/1000, w.reduce((a,b)=>a+b,0)/w.length]);
+    };
+    const mittel = lang ? ', Tagesmittel' : '';
+    const nebenluecke = lang ? 1.5*86400 : Math.max(6*3600, 3*d.schritt);
+    const basis = {von:zr.von, bis:zr.bis, art, luecke:Math.max(6*3600, 3*d.schritt)};
+    if(gewichte.length) waageKurve('#wa-k-gewicht', {...basis, titel:'Gewicht (kg)', punkte:d.punkte.map(p=>[p[0],p[1]]), farbe:'var(--wa-gewicht)', stellen:2, einheit:'kg', hoehe:210, ereignisse:d.ereignisse});
+    if(d.tage.some(t=>t.diff!=null && !t.eingriff)) waageBalken('#wa-k-tage', {...basis, titel:'Zuwachs pro Tag (kg)', tage:d.tage});
+    if(d.punkte.some(p=>p[2]!=null)) waageKurve('#wa-k-temp', {...basis, luecke:nebenluecke, titel:'Außentemperatur (°C)'+mittel, nurTag:lang, punkte:reihe(2), farbe:'var(--wa-temp)', stellen:1, einheit:'°C', hoehe:140});
+    if(d.punkte.some(p=>p[3]!=null)) waageKurve('#wa-k-akku', {...basis, luecke:nebenluecke, titel:'Akku (V)'+mittel, nurTag:lang, punkte:reihe(3), farbe:'var(--ink-soft)', stellen:2, einheit:'V', hoehe:120, minSpanne:0.4});
+  }
+  app.querySelectorAll('[data-art]').forEach(b=>b.onclick=()=>zeige(b.dataset.art, w.letzter?waageVersatzFuer(b.dataset.art, Math.min(w.letzter.ts, zr.bis-1)):0));
+  $('#wa-zurueck').onclick = () => zeige(art, versatz+1);
+  $('#wa-vor').onclick = () => zeige(art, versatz-1);
+  const bearb = $('#wa-bearbeiten');
+  if(bearb) bearb.onclick = () => scaleForm(w, ()=>{ if(nav.view==='waage') renderWaage(); });
+  app.querySelectorAll('[data-zeitraum]').forEach(b=>b.onclick=()=>zeitraumForm(d.zeitraeume.find(z=>z.id===b.dataset.zeitraum)));
+}
+
+function zeitraumForm(z) {
+  const lokal = (ts) => { const t=new Date(ts*1000); return isoTag(t)+'T'+t.toTimeString().slice(0,5); };
+  openModal('Zeitraum ändern', `
+    <p class="muted">${esc(z.colonyName)} · ${esc(z.scaleName)}</p>
+    ${field('Auf der Waage seit','von',lokal(z.fromTs),true,'datetime-local')}
+    ${z.toTs ? field('bis','bis',lokal(z.toTs),true,'datetime-local') : '<p class="muted small">Das Ende trägt BeeTown ein, sobald das Volk umzieht oder eine andere Waage bekommt.</p>'}`,
+    async(data, close)=>{
+      /* unveraenderte Felder sekundengenau lassen */
+      const ts = (text, alt) => text===lokal(alt) ? alt : Math.floor(new Date(text).getTime()/1000);
+      if(!data.von || (z.toTs && !data.bis)) return alert('Bitte Datum und Uhrzeit angeben.');
+      await api('POST', './api/waagen_zeitraum/'+z.id, {fromTs:ts(data.von, z.fromTs), toTs:z.toTs?ts(data.bis, z.toTs):0});
+      close(); if(nav.view==='waage') renderWaage();
+    });
+}
+
+/* ---------- Diagramme ---------- */
+const WD = {links:38, rechts:10, oben:12, unten:22};
+/* Runde Achsenwerte, hoechstens rund `anzahl` Stueck */
+function achsenWerte(min, max, anzahl=4) {
+  const roh = (max-min)/anzahl || 1, zehner = 10**Math.floor(Math.log10(roh));
+  const schritt = [1,2,5,10].map(f=>f*zehner).find(x=>x>=roh*0.999);
+  const erg = [];
+  for(let v=Math.floor(min/schritt+1e-9)*schritt; v<max+schritt*0.999; v+=schritt) erg.push(Number(v.toFixed(6)));
+  return erg;
+}
+function zeitAchse(o, x) {
+  const marken = [], d = new Date(o.von*1000);
+  if(o.art==='woche') for(let i=0;i<7;i++) marken.push([new Date(d.getFullYear(),d.getMonth(),d.getDate()+i,12), t=>t.toLocaleDateString('de-DE',{weekday:'short'}).slice(0,2)+' '+t.getDate()+'.']);
+  else if(o.art==='monat') for(const tag of [1,5,10,15,20,25,30]) { const t=new Date(d.getFullYear(),d.getMonth(),tag,12); if(t.getMonth()===d.getMonth()) marken.push([t, t=>t.getDate()+'.']); }
+  else for(let m=d.getMonth(); new Date(d.getFullYear(),m,1)/1000<o.bis; m++) marken.push([new Date(d.getFullYear(),m,15), t=>t.toLocaleDateString('de-DE',{month:'short'}).slice(0,o.art==='jahr'?1:3)]);
+  return marken.map(([t,f])=>`<text x="${x(t/1000).toFixed(1)}" y="${o.hoehe-6}" text-anchor="middle">${f(t)}</text>`).join('');
+}
+function diagrammRahmen(ziel, o, min, max) {
+  const el = $(ziel), breite = Math.max(280, el.clientWidth);
+  const werte = achsenWerte(min, max, o.hoehe>180?4:3), u = werte[0], ob = werte[werte.length-1];
+  const x = (ts)=>WD.links+(ts-o.von)/(o.bis-o.von)*(breite-WD.links-WD.rechts);
+  const y = (v)=>o.hoehe-WD.unten-(v-u)/(ob-u)*(o.hoehe-WD.unten-WD.oben);
+  const nk = Math.max(0, Math.min(2, -Math.floor(Math.log10(werte[1]-werte[0])+1e-9)));
+  const gitter = werte.map(v=>`<line class="wa-gitter" x1="${WD.links}" x2="${breite-WD.rechts}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}"/><text x="${WD.links-6}" y="${(y(v)+4).toFixed(1)}" text-anchor="end">${KG(v,nk).replace('-','−')}</text>`).join('');
+  const zeichne = (inhalt, beschreibung) => {
+    el.innerHTML = `<figure class="wa-diagramm"><figcaption>${o.titel}<output></output></figcaption>
+      <svg viewBox="0 0 ${breite} ${o.hoehe}" tabindex="0" role="img" aria-label="${esc(o.titel+', '+beschreibung)}">${gitter}${zeitAchse(o,x)}${inhalt}<g class="wa-zeiger"></g></svg></figure>`;
+    return {svg:$('svg',el), zeiger:$('.wa-zeiger',el), anzeige:$('output',el)};
+  };
+  return {breite, x, y, zeichne};
+}
+/* Finger/Maus/Pfeiltasten: naechster Messwert mit senkrechter Linie, Wert steht neben dem Titel */
+function diagrammZeiger(teile, breite, stellenX, zeige) {
+  let nr = -1;
+  const setze = (n) => { nr = n; teile.zeiger.innerHTML = n<0 ? '' : zeige(n, teile.anzeige); if(n<0) teile.anzeige.textContent=''; };
+  const suche = (e) => {
+    const r = teile.svg.getBoundingClientRect(), px = (e.clientX-r.left)/r.width*breite;
+    let best = 0;
+    stellenX.forEach((sx,i)=>{ if(Math.abs(sx-px)<Math.abs(stellenX[best]-px)) best=i; });
+    setze(best);
+  };
+  teile.svg.addEventListener('pointerdown', suche);
+  teile.svg.addEventListener('pointermove', suche);
+  teile.svg.addEventListener('pointerleave', (e)=>{ if(e.pointerType==='mouse') setze(-1); });
+  teile.svg.addEventListener('blur', ()=>setze(-1));
+  teile.svg.addEventListener('keydown', (e)=>{
+    if(e.key!=='ArrowLeft' && e.key!=='ArrowRight') return;
+    e.preventDefault();
+    setze(nr<0 ? stellenX.length-1 : Math.max(0, Math.min(stellenX.length-1, nr+(e.key==='ArrowLeft'?-1:1))));
+  });
+}
+function waageKurve(ziel, o) {
+  const p = o.punkte.filter(q=>q[1]!=null);
+  let min = Infinity, max = -Infinity;
+  for(const [,v] of p) { if(v<min) min=v; if(v>max) max=v; }
+  const fehlt = (o.minSpanne||1)-(max-min);
+  if(fehlt>0) { min-=fehlt/2; max+=fehlt/2; }
+  const {breite, x, y, zeichne} = diagrammRahmen(ziel, o, min, max);
+  /* Linie unterbrechen, wo die Waage laenger nichts gemeldet hat oder leer war */
+  let pfad = '', vor = null, unterbrochen = true;
+  for(const [ts,v] of o.punkte) {
+    if(v==null) { unterbrochen = true; continue; }
+    pfad += unterbrochen || ts-vor>o.luecke ? `M${x(ts).toFixed(1)} ${y(v).toFixed(1)}h0` : `L${x(ts).toFixed(1)} ${y(v).toFixed(1)}`;
+    vor = ts; unterbrochen = false;
+  }
+  const tageMitEingriff = [...new Set((o.ereignisse||[]).map(e=>e.tag))];
+  const marken = tageMitEingriff.map(t=>{ const mx=x(tagVon(t)/1000).toFixed(1);
+    return `<line class="wa-eingriff" x1="${mx}" x2="${mx}" y1="${WD.oben}" y2="${o.hoehe-WD.unten}"/><circle class="wa-eingriff-punkt" cx="${mx}" cy="${WD.oben}" r="4"/>`; }).join('');
+  const letzter = p[p.length-1];
+  const teile = zeichne(`${marken}<path d="${pfad}" fill="none" stroke="${o.farbe}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`,
+    `letzter Wert ${KG(letzter[1],o.stellen)} ${o.einheit}`);
+  if(tageMitEingriff.length) $(ziel).insertAdjacentHTML('beforeend','<p class="wa-legende"><i></i>Eingriff laut Stockkarte oder Waagenwechsel</p>');
+  diagrammZeiger(teile, breite, p.map(q=>x(q[0])), (n, anzeige)=>{
+    const [ts,v] = p[n], px = x(ts).toFixed(1);
+    anzeige.textContent = `${KG(v,o.stellen)} ${o.einheit} · ${o.nurTag ? tagKurz(isoTag(new Date(ts*1000))) : tsText(ts)}`;
+    return `<line x1="${px}" x2="${px}" y1="${WD.oben}" y2="${o.hoehe-WD.unten}"/><circle cx="${px}" cy="${y(v).toFixed(1)}" r="4.5" fill="${o.farbe}"/>`;
+  });
+}
+function waageBalken(ziel, o) {
+  o = {...o, hoehe:150};
+  const tage = o.tage.filter(t=>t.diff!=null && !t.eingriff);
+  let min = Math.min(0, ...tage.map(t=>t.diff)), max = Math.max(0, ...tage.map(t=>t.diff));
+  if(max-min<1) { if(-min>max) min = max-1; else max = min+1; }
+  const {breite, x, y, zeichne} = diagrammRahmen(ziel, o, min, max);
+  const platz = x(o.von+86400)-x(o.von), b = Math.min(24, Math.max(1, platz-(platz>4?2:0.5)));
+  const mitte = (t)=>x(tagVon(t.tag)/1000);
+  const balken = (t) => {
+    const h = Math.abs(y(t.diff)-y(0)), r = Math.min(4, b/2, h), l = mitte(t)-b/2, re = l+b, s = t.diff<0?1:-1, y0 = y(0), ye = y0+s*h;
+    return `M${l.toFixed(1)} ${y0.toFixed(1)}V${(ye-s*r).toFixed(1)}Q${l.toFixed(1)} ${ye.toFixed(1)} ${(l+r).toFixed(1)} ${ye.toFixed(1)}H${(re-r).toFixed(1)}Q${re.toFixed(1)} ${ye.toFixed(1)} ${re.toFixed(1)} ${(ye-s*r).toFixed(1)}V${y0.toFixed(1)}Z`;
+  };
+  const teile = zeichne(`<path d="${tage.filter(t=>t.diff>=0).map(balken).join('')}" fill="var(--wa-gewicht)"/><path d="${tage.filter(t=>t.diff<0).map(balken).join('')}" fill="var(--wa-temp)"/>
+    <line class="wa-null" x1="${WD.links}" x2="${breite-WD.rechts}" y1="${y(0).toFixed(1)}" y2="${y(0).toFixed(1)}"/>`, `${tage.length} Tage`);
+  diagrammZeiger(teile, breite, tage.map(mitte), (n, anzeige)=>{
+    const t = tage[n];
+    anzeige.textContent = `${kgDiff(t.diff,2)} kg · ${tagKurz(t.tag)}`;
+    return `<path class="wa-balken-aktiv" d="${balken(t)}"/>`;
+  });
+}
+
 async function renderArchive() {
   const veraltet = ansichtBeginnt();
   setHeader('Archiv',true);
@@ -7374,8 +7738,8 @@ async function renderSettings() {
   setHeader('Einstellungen',true);
   /* Einstellungen VOR dem Aufbau laden. Schlaegt das fehl, erscheint die Fehlermeldung statt
      eines Formulars mit Standardwerten - das haette beim Speichern alles ueberschrieben. */
-  const [scales,trachten,apiaries,einst]=await Promise.all([
-    apiGet('./api/scales'), apiGet('./api/trachten'), apiGet('./api/apiaries'), apiGet('./api/settings')]);
+  const [trachten,apiaries,einst]=await Promise.all([
+    apiGet('./api/trachten'), apiGet('./api/apiaries'), apiGet('./api/settings')]);
   if(veraltet()) return;
   const settingsSection = (id,title,body) => `<details class="settings-section" data-sec="${id}">
       <summary class="section-h">${title}</summary>
@@ -7417,9 +7781,8 @@ async function renderSettings() {
       </ul>
       <button class="btn btn-ghost block" id="add-apiary" style="margin-top:.5rem">+ Standort anlegen</button>`)}
     ${settingsSection('waagen','Stockwaagen',`
-      <p class="muted">Bis zu 5 Beelogger-Waagen eintragen.</p>
-      <ul class="card-list">${scales.map((s)=>`<li class="card"><div class="card-main"><div class="card-title">${esc(s.name)}</div><div class="card-sub scale-url-preview">${esc(s.url||'–')}</div></div><button class="btn btn-ghost btn-sm" data-edit-scale="${s.id}">Bearbeiten</button></li>`).join('')}${scales.length===0?'<li class="card muted" style="justify-content:center">Noch keine Waagen</li>':''}</ul>
-      ${scales.length<5?'<button class="btn btn-ghost block" id="add-scale">+ Waage hinzufügen</button>':''}`)}
+      <p class="muted">Eintragen, ändern und löschen: alles auf der Seite „Waagen“.</p>
+      <button class="btn btn-ghost block" id="settings-waagen">⚖️ Waagen öffnen</button>`)}
     ${settingsSection('trachten','Ernte – Trachten',`
       <p class="muted">Welche Trachten stehen beim Ernte-Erfassen zur Auswahl? Zum Umbenennen antippen.</p>
       <ul class="card-list" id="trachten-list">
@@ -7606,7 +7969,7 @@ async function renderSettings() {
       <p class="muted" id="sysupd-status" style="margin-top:.6rem"></p>`)}</div>
     <div id="backup-section-wrap">${settingsSection('datensicherung','Backup',`
       <a class="btn btn-ghost block" href="./api/backup?format=zip" download>Backup exportieren (.zip, mit Fotos)</a>
-      <a class="btn btn-ghost block" href="./api/backup" download style="margin-top:.5rem">Nur Daten exportieren (.json, ohne Fotos)</a>
+      <a class="btn btn-ghost block" href="./api/backup" download style="margin-top:.5rem">Nur Daten exportieren (.json, ohne Fotos und Waagen-Messwerte)</a>
       <label class="btn btn-ghost block" style="margin-top:.5rem">Backup importieren (.zip oder .json)<input type="file" accept="application/zip,.zip,application/json,.json" id="import-input" hidden></label>
       <p class="muted" style="margin-top:.5rem">Die .json-Datei enthält keine Fotos – für eine vollständige Sicherung die .zip-Datei nehmen.</p>`)}</div>
     ${settingsSection('bereinigen','Daten bereinigen',`
@@ -7743,7 +8106,7 @@ async function renderSettings() {
   document.querySelectorAll('[data-edit-apiary]').forEach(li=>{
     li.onclick=()=>apiaryForm(apiaries.find(x=>x.id===li.dataset.editApiary),()=>renderSettings());
   });
-  const addScale=$('#add-scale'); if(addScale) addScale.onclick=()=>scaleForm(null,()=>renderSettings());
+  $('#settings-waagen').onclick=()=>go('waagen',{from:'settings', fromParams:{restoreScrollY:window.scrollY}});
 
   document.getElementById('trachten-add')?.addEventListener('click', ()=>trachtForm(null, ()=>renderSettings()));
   document.querySelectorAll('#trachten-list li[data-id]').forEach(li=>{
@@ -7794,7 +8157,6 @@ async function renderSettings() {
       if(nav.view==='settings') renderSettings();
     } catch(err) { alert('Fehler: '+err.message); }
   });
-  document.querySelectorAll('[data-edit-scale]').forEach((b)=>{ const s=scales.find((x)=>x.id===b.dataset.editScale); b.onclick=()=>scaleForm(s,()=>renderSettings()); });
   // Alle-Völker Konfiguration laden
   {
     const s=einst;
@@ -8115,9 +8477,11 @@ function trachtForm(existing, onSaved, onDeleted) {
 }
 function scaleForm(existing, after) {
   openModal(existing?'Waage bearbeiten':'Neue Waage',`
-    ${field('Name','name',existing?.name,true)}${field('URL (http://...)','url',existing?.url)}${textareaField('Notizen','notes',existing?.notes)}`,
-    async(data,close,neu)=>{ if(!data.name.trim()) return alert('Bitte einen Namen eingeben.'); if(existing) await api('PUT','./api/scales/'+existing.id,data); else await api('POST','./api/scales',{...data, neueId:neu}); close(); if(after) after(); },
-    existing?async(close)=>{ if(!confirm('Waage löschen?')) return; await api('DELETE','./api/scales/'+existing.id); close(); if(after) after(); }:null);
+    ${field('Name','name',existing?.name,true)}${field('Adresse der einzelnen Waage','url',existing?.url)}
+    <p class="muted small">beelogger-Seite, z. B. https://…/beeloggerD1_1/beelogger_show.php. Welches Volk darauf steht, legst du beim Volk fest.</p>${textareaField('Notizen','notes',existing?.notes)}`,
+    async(data,close,neu)=>{ if(!data.name.trim()) return alert('Bitte einen Namen eingeben.'); if(existing) await api('PUT','./api/scales/'+existing.id,data); else await api('POST','./api/scales',{...data, neueId:neu}); close(); if(after) after();
+      if(data.url.trim() && data.url!==existing?.url) waageAbrufen(existing?.id||neu); },
+    existing?async(close)=>{ if(!confirm('Waage löschen? Schon abgerufene Messwerte bleiben im Archiv.')) return; await api('DELETE','./api/scales/'+existing.id); close(); if(after) after(); }:null);
 }
 
 /* ============================================================

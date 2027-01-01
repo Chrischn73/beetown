@@ -204,10 +204,10 @@ def test_json_null_wird_standardwert(app):
 
 
 def test_schema_ist_einzige_quelle(app):
-    """Jede Tabelle der Datenbank (ausser settings) steht in SCHEMA und hat
+    """Jede Tabelle der Datenbank (ausser settings und den Messwerten der Waagen) steht in SCHEMA und hat
     dort genau die Spalten, die auch in der Datenbank sind."""
     con = app.db()
-    for (t,) in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name!='settings'"):
+    for (t,) in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('settings','scale_readings')"):
         db_spalten = [r[1] for r in con.execute(f"PRAGMA table_info({t})")]
         assert db_spalten == [sp.name for sp in app.server.SCHEMA[t]], t
     con.close()

@@ -41,6 +41,12 @@ def hash_db(h, db_path):
             h.update(repr((typ, name, sql)).encode())
             if typ != "table" or name.startswith("sqlite_"):
                 continue
+            if name == "scale_readings":
+                # Messwerte der Stockwaagen kommen stuendlich dazu und liegen auch auf dem
+                # Waagen-Server: Sie allein loesen hoechstens ein Archiv pro Woche aus.
+                neueste = con.execute("SELECT MAX(ts) FROM scale_readings").fetchone()[0]
+                h.update(repr((neueste or 0) // (7 * 86400)).encode())
+                continue
             ncols = len(con.execute(f'SELECT * FROM "{name}" LIMIT 0').description)
             order = ",".join(str(i) for i in range(1, ncols + 1))
             for row in con.execute(f'SELECT * FROM "{name}" ORDER BY {order}'):
