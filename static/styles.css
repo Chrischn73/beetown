@@ -1085,3 +1085,35 @@ body.has-bottom-nav #app{padding-bottom:calc(5.5rem + var(--safe-bottom))}
 /* Waagen-Menue (v3.0.03) */
 .wa-menue{gap:.5rem}
 .wa-zeit{gap:.4rem; margin:.5rem 0 0}
+
+/* ---------- Waagen-Archiv und Jahresblatt (v3.0.04) ---------- */
+/* Zuwachs in Honig, Abnahme in Blau, Grau um null */
+:root{--kal-p1:#dcae50; --kal-p2:#c28a1c; --kal-p3:#935c02; --kal-p4:#573500; --kal-n:#e3ded5; --kal-m1:#a5c6f0; --kal-m2:#2a78d6}
+:root[data-theme="dark"]{--kal-p1:#664d1c; --kal-p2:#99701f; --kal-p3:#cf951d; --kal-p4:#ffd27a; --kal-n:#40392e; --kal-m1:#2c4f7c; --kal-m2:#5a9ff0}
+@media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){--kal-p1:#664d1c; --kal-p2:#99701f; --kal-p3:#cf951d; --kal-p4:#ffd27a; --kal-n:#40392e; --kal-m1:#2c4f7c; --kal-m2:#5a9ff0} }
+.kal-p1{fill:var(--kal-p1); background:var(--kal-p1)} .kal-p2{fill:var(--kal-p2); background:var(--kal-p2)}
+.kal-p3{fill:var(--kal-p3); background:var(--kal-p3)} .kal-p4{fill:var(--kal-p4); background:var(--kal-p4)}
+.kal-m1{fill:var(--kal-m1); background:var(--kal-m1)} .kal-m2{fill:var(--kal-m2); background:var(--kal-m2)}
+.kal-n{fill:var(--kal-n); background:var(--kal-n)}
+.kal-ohne{fill:none; stroke:var(--ink-soft); stroke-width:1; box-shadow:inset 0 0 0 1px var(--ink-soft)}
+.kal-leer{fill:var(--line); opacity:.35; background:var(--line)}
+.kal-eingriff{fill:var(--ink); stroke:var(--surface); stroke-width:.8; pointer-events:none}
+.kal-wahl{fill:none; stroke:var(--ink); stroke-width:2; pointer-events:none}
+.kal-wahl[hidden]{display:none}
+.wa-diagramm.kal svg{cursor:pointer; margin:0 auto}
+.kal-legende{display:flex; flex-wrap:wrap; gap:.25rem .7rem; padding:.5rem .4rem .2rem; font-size:.76rem; color:var(--ink-soft)}
+.kal-legende span{display:inline-flex; align-items:center; gap:.3rem}
+.kal-legende i{width:12px; height:12px; border-radius:3px; flex:none}
+.kal-mitpunkt{background:radial-gradient(circle,var(--ink) 2px,var(--kal-n) 2.6px)}
+.kal-tipp{margin:.1rem .4rem .4rem}
+.bl-tagkarte{margin-bottom:.6rem}
+.bl-tagkarte .wa-blaettern{margin:0 0 .3rem}
+.bl-tagkarte .wa-diagramm{border:0; padding:.5rem 0 0}
+.bl-eintrag{margin-top:.35rem; font-size:.9rem}
+.wa-balken{height:6px; margin-top:.45rem; border-radius:3px; background:var(--line); overflow:hidden}
+.wa-balken i{display:block; height:100%; background:var(--wa-gewicht); border-radius:0 3px 3px 0}
+.dl-csv a{color:inherit; font-weight:600}
+.dl-liste{margin:.3rem 0; padding-left:1.2rem}
+.abf-hinweis{margin:0 0 .9rem; padding:.6rem .8rem; font-size:.88rem; background:var(--chip-bg); color:var(--chip-ink); border:1px solid var(--chip-line); border-radius:var(--radius)}
+.abf-schritte{margin:.3rem 0 .8rem; padding-left:1.3rem}
+.abf-schritte li{margin-bottom:.3rem}

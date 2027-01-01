@@ -1,5 +1,5 @@
 /* Service-Worker: App-Hülle offline verfügbar, API-Aufrufe immer live (Netzwerk). */
-const CACHE = 'beetown-shell-v3.0.03';
+const CACHE = 'beetown-shell-v3.0.04';
 const SHELL = [
   './', './index.html', './app.js', './varroa.js', './styles.css', './manifest.json',
   './icon-192.png', './icon-512.png',

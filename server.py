@@ -550,6 +550,8 @@ SCHEMA = {
                       Sp("queenYear"), Sp("queenNr"), _int("fromTs"), _int("toTs"), Sp("createdAt")],  # toTs 0 = laeuft
     # Eingriffe geloeschter Voelker, damit man Gewichtsspruenge spaeter noch versteht (seit v2.9.88)
     "scale_events": [Sp("id"), Sp("colonyId"), Sp("date"), Sp("text"), Sp("createdAt")],
+    # Geloeschte Zeitraeume [fromTs, toTs): Der Abruf holt diese Messwerte nicht wieder (seit v3.0.04)
+    "scale_locks": [Sp("id"), Sp("scaleId"), _int("fromTs"), _int("toTs"), _int("anzahl"), Sp("createdAt")],
     "trachten": [Sp("id"), Sp("name"), Sp("createdAt")],
     "reminders": [
         Sp("id"), Sp("text"), Sp("apiaryId"), Sp("apiaryName"), Sp("createdAt"), Sp("dueDate"),
@@ -602,7 +604,7 @@ SCHEMA = {
     "feeding_deleted": [Sp("id"), _int("year"), Sp("fuetterType"), Sp("liter", "REAL", "0", "float", 0), Sp("createdAt")],
 }
 # Schreibt nur der Server selbst, kein POST/PUT von aussen
-NUR_SERVER = {"feeding_deleted", "scale_periods", "scale_events"}
+NUR_SERVER = {"feeding_deleted", "scale_periods", "scale_events", "scale_locks"}
 
 # Spalten, die PUT nie anfasst (zusaetzlich zu id und Altspalten)
 PUT_OHNE = {
@@ -1108,19 +1110,28 @@ def waage_seite_lesen(seite):
 
 def messwerte_speichern(con, sid, zeilen):
     """Liefert die Zahl der neuen Messwerte. Schon vorhandene werden aufgefrischt: Wer auf der
-    beelogger-Seite einen Ausreisser korrigiert, hat ihn damit auch hier berichtigt."""
+    beelogger-Seite einen Ausreisser korrigiert, hat ihn damit auch hier berichtigt. Was in BeeTown
+    geloescht wurde (scale_locks), bleibt draussen. Geprueft wird beim Schreiben selbst, damit ein
+    Loeschen waehrend des Abrufs nicht ins Leere geht."""
     zahl = lambda: con.execute("SELECT COUNT(*) FROM scale_readings WHERE scaleId=?", (sid,)).fetchone()[0]
     vorher = zahl()
     con.executemany(f"INSERT OR REPLACE INTO scale_readings(scaleId,{','.join(MESSWERT_SPALTEN)}) "
-                    f"VALUES(?{',?' * len(MESSWERT_SPALTEN)})", ((sid,) + z for z in zeilen))
+                    f"SELECT ?{',?' * len(MESSWERT_SPALTEN)} WHERE NOT EXISTS"
+                    "(SELECT 1 FROM scale_locks WHERE scaleId=? AND fromTs<=? AND toTs>?)",
+                    ((sid,) + tuple(z) + (sid, z[0], z[0]) for z in zeilen))
     return zahl() - vorher
 
 
-def waage_abrufen(sid, url):
+def waage_abrufen(sid, url, entsperren=None):
     """Holt neue Messwerte einer Waage. Reicht die Wochenansicht nicht bis an die gespeicherten
-    Werte heran (BeeTown war lange aus, neue Waage), dann Monat, dann Gesamt."""
+    Werte heran (BeeTown war lange aus, neue Waage), dann Monat, dann Gesamt.
+    entsperren: Sperre, die nach gelungenem Abruf faellt; dafuer wird immer alles geholt."""
     con = db()
-    try: letzte = con.execute("SELECT MAX(ts) FROM scale_readings WHERE scaleId=?", (sid,)).fetchone()[0]
+    try:
+        # Die neuesten Werte geloescht: bis dahin war schon alles da
+        letzte = None if entsperren else con.execute(
+            "SELECT MAX(ts) FROM (SELECT MAX(ts) AS ts FROM scale_readings WHERE scaleId=? "
+            "UNION ALL SELECT MAX(toTs)-1 FROM scale_locks WHERE scaleId=?)", (sid, sid)).fetchone()[0]
     finally: con.close()
     zeilen = []
     for ansicht in WAAGEN_ANSICHTEN if letzte else WAAGEN_ANSICHTEN[-1:]:
@@ -1130,6 +1141,7 @@ def waage_abrufen(sid, url):
     try:
         # Waage waehrend des Abrufs geloescht: nichts mehr ablegen
         if not con.execute("SELECT 1 FROM scales WHERE id=? AND COALESCE(deletedAt,'')=''", (sid,)).fetchone(): return 0
+        if entsperren: con.execute("DELETE FROM scale_locks WHERE id=? AND scaleId=?", (entsperren, sid))
         neu = messwerte_speichern(con, sid, zeilen)
         con.commit()
         return neu
@@ -1185,7 +1197,7 @@ def startseite_hinweise(con):
     return erg
 
 
-def waagen_abrufen(nur=None):
+def waagen_abrufen(nur=None, entsperren=None):
     """Alle Waagen (oder die eine) abrufen. Ein Fehler betrifft nur die jeweilige Waage."""
     with _waagen_lock:
         con = db()
@@ -1199,7 +1211,7 @@ def waagen_abrufen(nur=None):
             fehler = ""
             try:
                 if w["typ"] not in WAAGENTYPEN: raise ValueError("Diesen Waagentyp kennt BeeTown nicht")
-                neu += WAAGENTYPEN[w["typ"]]["abrufen"](w["id"], w["url"])
+                neu += WAAGENTYPEN[w["typ"]]["abrufen"](w["id"], w["url"], entsperren)
             except urllib.error.HTTPError as e: fehler = f"Der Waagen-Server meldet Fehler {e.code}"
             except ValueError as e: fehler = str(e)
             except (OSError, http.client.HTTPException): fehler = "Der Waagen-Server ist nicht erreichbar"
@@ -1257,7 +1269,7 @@ def waage_loeschen(con, sid):
     """Waage mit allen Messwerten und Zuordnungen endgueltig loeschen. Das normale Loeschen hebt sie im Archiv auf."""
     if not con.execute("SELECT 1 FROM scales WHERE id=?", (sid,)).fetchone(): return False
     con.execute("UPDATE colonies SET scaleId='' WHERE scaleId=?", (sid,))
-    for t in ("scale_readings", "scale_periods"): con.execute(f"DELETE FROM {t} WHERE scaleId=?", (sid,))
+    for t in ("scale_readings", "scale_periods", "scale_locks"): con.execute(f"DELETE FROM {t} WHERE scaleId=?", (sid,))
     con.execute("DELETE FROM scales WHERE id=?", (sid,))
     _waagen_status.pop(sid, None)
     eingriffe_aufraeumen(con); return True
@@ -1556,6 +1568,96 @@ def auswertung_jahr(con, zeitraeume, jahr):
                        "trachttage": sum(t["diff"] >= TRACHT_TAG_KG for t in saison),
                        "besterTag": bester["tag"] if bester else "", "besterKg": round(bester["diff"], 1) if bester else None},
             "monate": [{"monat": m, "kg": round(sum(w), 1), "tage": len(w)} for m, w in sorted(monate.items())]}
+
+
+# ---------------------------------------------------------------------------
+# Archivseite: ein Jahr, alle Voelker, dazu Messwerte ohne Volk und Loeschen (seit v3.0.04)
+# ---------------------------------------------------------------------------
+def _zaehlen(con, teile):
+    """(Anzahl, erster, letzter Messwert) ueber mehrere Abschnitte"""
+    z = [con.execute("SELECT COUNT(*),MIN(ts),MAX(ts) FROM scale_readings WHERE scaleId=? AND ts>=? AND ts<?", t).fetchone() for t in teile]
+    z = [x for x in z if x[0]]
+    return sum(x[0] for x in z), min((x[1] for x in z), default=None), max((x[2] for x in z), default=None)
+
+
+def _zuschneiden(teile, von, bis):
+    return [(sid, max(a, von), min(b, bis)) for sid, a, b in teile if max(a, von) < min(b, bis)]
+
+
+def ohne_volk(zeitraeume, sid, von, bis):
+    """Abschnitte von [von, bis), in denen kein Volk auf der Waage stand"""
+    frei = []
+    for z in sorted((z for z in zeitraeume if z["scaleId"] == sid), key=lambda z: z["fromTs"]):
+        if z["fromTs"] > von: frei.append((sid, von, min(z["fromTs"], bis)))
+        von = max(von, z["toTs"] or IMMER)
+        if von >= bis: break
+    if von < bis: frei.append((sid, von, bis))
+    return [f for f in frei if f[1] < f[2]]
+
+
+def waagen_archiv(con, jahr=None):
+    """Ein Kalenderjahr (ohne Angabe das juengste mit Messwerten): Saison je Volk mit Vorjahr,
+    Messwerte ohne Volk und die geloeschten Zeitraeume."""
+    waagen = {w["id"]: w for w in rows(con, "SELECT * FROM scales ORDER BY name")}
+    jahre = set()
+    for sid in waagen:
+        _, a, b = _zaehlen(con, [(sid, 0, IMMER)])
+        if a is None: continue
+        jahre |= {j for j in range(datetime.fromtimestamp(a).year, datetime.fromtimestamp(b).year + 1) if con.execute(
+            "SELECT 1 FROM scale_readings WHERE scaleId=? AND ts>=? AND ts<? LIMIT 1", (sid, *_jahresgrenzen(j))).fetchone()}
+    if jahr is None: jahr = max(jahre, default=datetime.fromtimestamp(jetzt_ts()).year)
+    von, bis = _jahresgrenzen(jahr)
+    alle, je_volk, voelker = rows(con, ZEITRAEUME_SQL + "ORDER BY p.fromTs"), {}, []
+    for z in alle: je_volk.setdefault(z["colonyId"], []).append(z)
+    for cid, zeitraeume in je_volk.items():
+        anzahl, erster, letzter = _zaehlen(con, _zuschneiden(abschnitte(zeitraeume), von, bis))
+        if not anzahl: continue
+        im_jahr = [z for z in zeitraeume if z["fromTs"] < bis and (z["toTs"] or IMMER) > von]
+        volk = con.execute("SELECT archived FROM colonies WHERE id=?", (cid,)).fetchone()
+        a = auswertung_jahr(con, zeitraeume, jahr)
+        davor = auswertung_jahr(con, zeitraeume, jahr - 1)["saison"] if jahr - 1 in jahre else None
+        eindeutig = lambda k: list(dict.fromkeys(z[k] for z in im_jahr if z[k]))
+        voelker.append({"id": cid, "name": im_jahr[-1]["colonyName"], "orte": eindeutig("apiaryName"), "waagen": eindeutig("scaleName"),
+                        "status": "gelöscht" if not volk else "archiviert" if volk["archived"] else "",
+                        "anzahl": anzahl, "von": erster, "bis": letzter, "trachten": len(a["trachten"]), **a["saison"],
+                        "vorjahr": davor if davor and davor["tage"] else None})
+    rest = []
+    for sid, w in waagen.items():
+        anzahl, erster, letzter = _zaehlen(con, ohne_volk(alle, sid, von, bis))
+        if anzahl: rest.append({"id": sid, "name": w["name"], "entfernt": bool(w["deletedAt"]), "anzahl": anzahl, "von": erster, "bis": letzter})
+    sperren = [{**s, "name": w["name"], "aufhebbar": bool((w["url"] or "").strip() and not w["deletedAt"])}
+               for s in rows(con, "SELECT * FROM scale_locks ORDER BY fromTs DESC") if (w := waagen.get(s["scaleId"]))]
+    return {"jahr": jahr, "jahre": sorted(jahre | {jahr}, reverse=True), "voelker": voelker, "ohneVolk": rest, "sperren": sperren}
+
+
+def messwerte_loeschen(con, art, rid, von, bis, nur_pruefen):
+    """Messwerte eines Volks oder einer Waage in [von, bis) loeschen und fuer den Abruf sperren.
+    nur_pruefen: nur sagen, was betroffen waere. None, wenn es Volk oder Waage nicht gibt."""
+    alle = rows(con, ZEITRAEUME_SQL + "ORDER BY p.fromTs")
+    if art == "volk": teile = abschnitte([z for z in alle if z["colonyId"] == rid])
+    else: teile = [(rid, 0, IMMER)] if con.execute("SELECT 1 FROM scales WHERE id=?", (rid,)).fetchone() else []
+    if not teile: return None
+    # Kuenftige Messwerte duerfen nicht unter die Sperre fallen ("ganzes Jahr" mitten im Jahr)
+    letzter = _zaehlen(con, teile)[2]
+    teile = [t for t in _zuschneiden(teile, von, min(bis, max(jetzt_ts(), letzter or 0) + 1)) if _zaehlen(con, [t])[0]]
+    anzahl, erster, letzter = _zaehlen(con, teile)
+    namen, frei = {}, 0
+    for sid, a, b in teile:
+        for z in (z for z in alle if z["scaleId"] == sid):
+            n = _zaehlen(con, _zuschneiden([(sid, z["fromTs"], z["toTs"] or IMMER)], a, b))[0]
+            if n: namen[z["colonyId"]] = (z["colonyName"], namen.get(z["colonyId"], ("", 0))[1] + n)
+        frei += _zaehlen(con, ohne_volk(alle, sid, a, b))[0]
+    waagen = [con.execute("SELECT url,deletedAt FROM scales WHERE id=?", (sid,)).fetchone() for sid in {t[0] for t in teile}]
+    erg = {"anzahl": anzahl, "von": erster, "bis": letzter, "voelker": [{"name": n, "anzahl": x} for n, x in namen.values()],
+           "ohneVolk": frei, "aufhebbar": all(w and (w["url"] or "").strip() and not w["deletedAt"] for w in waagen)}
+    if nur_pruefen: return erg
+    for sid, a, b in teile:
+        # Schon gesperrtes innerhalb des neuen Zeitraums geht in der neuen Sperre auf
+        alt = con.execute("SELECT COALESCE(SUM(anzahl),0) FROM scale_locks WHERE scaleId=? AND fromTs>=? AND toTs<=?", (sid, a, b)).fetchone()[0]
+        con.execute("DELETE FROM scale_locks WHERE scaleId=? AND fromTs>=? AND toTs<=?", (sid, a, b))
+        weg = con.execute("DELETE FROM scale_readings WHERE scaleId=? AND ts>=? AND ts<?", (sid, a, b)).rowcount
+        zeile_einfuegen(con, "scale_locks", {"id": new_id(), "scaleId": sid, "fromTs": a, "toTs": b, "anzahl": alt + weg, "createdAt": now_iso()})
+    return erg
 
 
 # ---------------------------------------------------------------------------
@@ -2398,6 +2500,10 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/waagen": return self._json(waagen_uebersicht(con))
             if path=="/api/waagen_hinweise": return self._json(startseite_hinweise(con))
             if path=="/api/waagen_vergleich": return self._json(saison_vergleich(con))
+            if path=="/api/waagen_archiv":
+                jahr=(q.get("jahr") or [""])[0]
+                if jahr and not (jahr.isdecimal() and 2020<=int(jahr)<=2100): return self._err(400,"Ungültiges Jahr")
+                return self._json(waagen_archiv(con,int(jahr) if jahr else None))
             if path=="/api/waagen_voelker":
                 try: tage=min(366,max(1,int((q.get("tage") or ["30"])[0])))
                 except ValueError: return self._err(400,"Ungültiger Zeitraum")
@@ -2423,7 +2529,7 @@ class Handler(BaseHTTPRequestHandler):
                         von,bis=(int((q.get(k) or [""])[0]) for k in ("von","bis"))
                         if not 0<=von<bis<=4102444800: raise ValueError
                 except ValueError: return self._err(400,"Ungültiger Zeitraum")
-                if not m.group(3): return self._json(reihe_details(con,teile,zeitraeume,von,bis))
+                if not m.group(3): return self._json({"name":titel,**reihe_details(con,teile,zeitraeume,von,bis)})
                 if m.group(3)=="/auswertung": return self._json(auswertung_jahr(con,zeitraeume,jahr))
                 daten=waage_csv(con,teile,zeitraeume,namen,jahr)
                 name=re.sub(r"[^A-Za-z0-9_-]+","-",titel).strip("-") or "Messwerte"
@@ -2526,6 +2632,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"neu":neu,"fehler":_waagen_status.get(m.group(1),{}).get("fehler","")})
         m=re.match(r"^/api/waagen/([^/]+)/zuordnen$",path)
         if m: return self._waage_zuordnen(m.group(1), self._rjson())
+        if path=="/api/waagen_daten_loeschen": return self._messwerte_loeschen(self._rjson())
+        m=re.match(r"^/api/waagen_sperre/([^/]+)/aufheben$",path)
+        if m: return self._sperre_aufheben(m.group(1))
         m=re.match(r"^/api/waagen_zeitraum/([^/]+)$",path)
         if m: return self._zeitraum_aendern(m.group(1), self._rjson())
         if path=="/api/abfueller_schluessel":
@@ -2700,6 +2809,29 @@ class Handler(BaseHTTPRequestHandler):
             con.execute("UPDATE colonies SET scaleId=? WHERE id=?",(sid,cid))
             zeitraeume_abgleichen(con); con.commit(); return self._json({"ok":True})
         finally: con.close()
+
+    def _messwerte_loeschen(self, body):
+        """Messwerte eines Zeitraums loeschen (seit v3.0.04), mit pruefen=true nur die Vorschau."""
+        try: von,bis=int(body.get("von")),int(body.get("bis"))
+        except (TypeError,ValueError): von=bis=0
+        if body.get("art") not in ("volk","waage") or not 0<=von<bis<=IMMER: return self._err(400,"Ungültiger Zeitraum")
+        con=db()
+        try:
+            erg=messwerte_loeschen(con,body["art"],str(body.get("id") or ""),von,bis,bool(body.get("pruefen")))
+            if erg is None: return self._err(404,"Dieses Volk oder diese Waage gibt es nicht (mehr)")
+            con.commit(); return self._json(erg)
+        finally: con.close()
+
+    def _sperre_aufheben(self, lid):
+        """Geloeschten Zeitraum wieder holen. Die Sperre faellt erst, wenn der Abruf gelungen ist."""
+        con=db()
+        try: s=con.execute("SELECT s.scaleId,w.url FROM scale_locks s JOIN scales w ON w.id=s.scaleId "
+                           "AND COALESCE(w.deletedAt,'')='' WHERE s.id=?",(lid,)).fetchone()
+        finally: con.close()
+        if not s or not (s["url"] or "").strip():
+            return self._err(404,"Diese Werte lassen sich nicht mehr holen: Sperre oder Waage gibt es nicht mehr")
+        neu=waagen_abrufen(s["scaleId"],lid)
+        return self._json({"neu":neu,"fehler":_waagen_status.get(s["scaleId"],{}).get("fehler","")})
 
     def _zeitraum_aendern(self, pid, body):
         """Beginn/Ende von Hand, z. B. wenn die Waage erst Tage spaeter zugeordnet wurde."""
@@ -2891,7 +3023,7 @@ class Handler(BaseHTTPRequestHandler):
                     # Die Messwerte bleiben im Archiv, deshalb auch Name und Zeitraeume der Waage
                     con.execute("UPDATE scales SET deletedAt=? WHERE id=?",(now_iso(),rid))
                 else:
-                    con.execute("DELETE FROM scale_periods WHERE scaleId=?",(rid,))
+                    for t in ("scale_periods","scale_locks"): con.execute(f"DELETE FROM {t} WHERE scaleId=?",(rid,))
                     con.execute("DELETE FROM scales WHERE id=?",(rid,))
             elif kind=="trachten":
                 con.execute("DELETE FROM trachten WHERE id=?",(rid,))
@@ -3049,6 +3181,7 @@ class Handler(BaseHTTPRequestHandler):
              "feeding_deleted":rows(con,"SELECT * FROM feeding_deleted"),
              "scale_periods":rows(con,"SELECT * FROM scale_periods"),
              "scale_events":rows(con,"SELECT * FROM scale_events"),
+             "scale_locks":rows(con,"SELECT * FROM scale_locks"),
              "settings":rows(con,"SELECT * FROM settings")}
 
     def api_restore(self, con, body, fotos_defekt=0):
