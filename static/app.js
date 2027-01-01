@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.88';
+const APP_VERSION = 'v2.9.89';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -1936,11 +1936,12 @@ function startExtras() {
 async function renderApiaries() {
   const veraltet = ansichtBeginnt();
   setHeader('BeeTown',false);
-  const [apiaries, reminders, alleVoelker, {logoDa, pd}] = await Promise.all([
+  const [apiaries, reminders, alleVoelker, {logoDa, pd}, waagenHinweise] = await Promise.all([
     apiGet('./api/apiaries'),
     apiGet('./api/reminders'),
     ladeAlleVoelker(),
     startExtras(),
+    apiGet('./api/waagen_hinweise').catch(()=>[]),
   ]);
   if(veraltet()) return;
   const counts={};
@@ -2002,6 +2003,7 @@ async function renderApiaries() {
   app.innerHTML=`
     ${updateNoticeHTML}
     ${usbWarningHTML}
+    ${waagenHinweise.length?`<button type="button" class="wa-start-hinweis" id="start-waagen-hinweis">${waagenHinweise.map(h=>`<span>⚖️ <strong>${esc(h.voelker.join(' / '))}</strong> (${esc(h.waage)}): ${esc(h.texte.join(' '))}</span>`).join('')}</button>`:''}
     <div class="brand">
       ${BEETOWN_LOGO}
       <div class="brand-text-col">
@@ -2167,6 +2169,7 @@ async function renderApiaries() {
   $('#open-lastentries').onclick=()=>go('lastentries');
   $('#open-varroacount').onclick=()=>go('varroacount');
   $('#open-waagen').onclick=()=>go('waagen');
+  const waHinweis=$('#start-waagen-hinweis'); if(waHinweis) waHinweis.onclick=()=>go('waagen');
   $('#open-archive').onclick=()=>go('archive');
   $('#open-requeue').onclick=()=>go('requeue');
   $('#open-settings').onclick=()=>go('settings');
@@ -7336,6 +7339,10 @@ const tageSumme = (tage) => { const w = tage.filter(t=>t.diff!=null && !t.eingri
 const waageVoelker = (w) => w.zeitraeume.filter(z=>!z.toTs);
 const waageVolkText = (w) => waageVoelker(w).map(z=>[z.colonyName, z.apiaryName].filter(Boolean).join(' · ')).join(' / ');
 
+const waageHinweise = (x) => x.hinweise.map(h=>`<div class="wa-fehler">⚠ ${esc(h)}</div>`).join('');
+/* Waagentypen [Wert, Name, Hilfe zur Adresse]. Abruf und Grenzwerte je Typ: WAAGENTYPEN in server.py */
+const WAAGEN_TYPEN = [['beelogger', 'Beelogger', 'beelogger-Seite der einzelnen Waage, z. B. https://…/beeloggerD1_1/beelogger_show.php.']];
+
 async function waageAbrufen(id) {
   try {
     const r = await api('POST', `./api/waagen/${id}/abrufen`, {});
@@ -7377,7 +7384,7 @@ async function renderWaagen() {
         <div class="card-sub card-sub-wrap">${[v.apiaryName, v.scaleName && '⚖️ '+v.scaleName].filter(Boolean).map(esc).join(' · ')}${mit?` (zusammen mit ${esc(mit)})`:''}</div>
         ${v.scaleId && v.letzter ? `<div class="wa-zeile"><span>heute <strong>${kgDiff(v.tage.find(t=>t.tag===heuteIso)?.diff)}</strong></span><span>7 Tage <strong>${kgDiff(tageSumme(v.tage.filter(t=>t.tag>=abIso(7))))}</strong></span></div>` : ''}
         ${v.letzter ? standText(v) : '<div class="muted small">Noch keine Messwerte</div>'}
-        ${v.fehler ? `<div class="wa-fehler">⚠ ${esc(v.fehler)}</div>` : ''}
+        ${waageHinweise(v)}
       </div>${v.scaleId ? gewicht(v) : ''}</li>`;
   };
   const waageKarte = (w) => `<li class="card wa-card" data-waage="${esc(w.id)}" role="button" tabindex="0">
@@ -7386,7 +7393,7 @@ async function renderWaagen() {
         <div class="card-sub card-sub-wrap">${esc(waageVolkText(w) || (w.deletedAt ? 'entfernt am '+fmtDate(w.deletedAt) : 'keinem Volk zugeordnet'))}</div>
         ${w.letzter ? `<div class="wa-zeile"><span>Akku <strong>${KG(w.letzter.battery,2)} V</strong></span></div>${standText(w)}`
           : `<div class="muted small">${w.url ? 'Noch keine Messwerte' : 'Keine Adresse eingetragen'}</div>`}
-        ${w.fehler ? `<div class="wa-fehler">⚠ ${esc(w.fehler)}</div>` : ''}
+        ${waageHinweise(w)}
       </div>${w.deletedAt ? '' : gewicht(w)}</li>`;
 
   /* Taeglicher Zuwachs: eine Zeile je Tag, eine Spalte je Volk. Ein Waagenwechsel aendert die Spalte nicht */
@@ -7498,7 +7505,7 @@ async function renderWaage() {
     <div class="card wa-kopf"><div class="card-main">
       <div class="card-title">${esc(volk ? [w.apiaryName, w.scaleName ? '⚖️ '+w.scaleName : 'zurzeit ohne Waage'].filter(Boolean).join(' · ') : waageVolkText(w) || (w.deletedAt?'Entfernte Waage':'Keinem Volk zugeordnet'))}</div>
       <div class="muted small">${w.letzter?'zuletzt '+tsText(w.letzter.ts)+(w.letzter.weight==null?' · Waage leer':''):'Noch keine Messwerte'}</div>
-      ${w.fehler?`<div class="wa-fehler">⚠ ${esc(w.fehler)}</div>`:''}
+      ${waageHinweise(w)}
     </div>${volk||w.deletedAt?'':'<button class="btn btn-ghost btn-sm" id="wa-bearbeiten">Bearbeiten</button>'}</div>
     <div class="wa-arten" role="group" aria-label="Zeitraum">${WAAGE_ARTEN.map(([k,t])=>`<button class="btn btn-sm ${k===art?'btn-primary':'btn-ghost'}" data-art="${k}" aria-pressed="${k===art}">${t}</button>`).join('')}</div>
     <div class="wa-blaettern">
@@ -8476,9 +8483,10 @@ function trachtForm(existing, onSaved, onDeleted) {
     } : null, true);
 }
 function scaleForm(existing, after) {
+  const typ = existing?.typ || WAAGEN_TYPEN[0][0];
   openModal(existing?'Waage bearbeiten':'Neue Waage',`
-    ${field('Name','name',existing?.name,true)}${field('Adresse der einzelnen Waage','url',existing?.url)}
-    <p class="muted small">beelogger-Seite, z. B. https://…/beeloggerD1_1/beelogger_show.php. Welches Volk darauf steht, legst du beim Volk fest.</p>${textareaField('Notizen','notes',existing?.notes)}`,
+    ${field('Name','name',existing?.name,true)}${selectField('Typ','typ',typ,WAAGEN_TYPEN.map(([v,t])=>[v,t]))}${field('Adresse','url',existing?.url)}
+    <p class="muted small">${WAAGEN_TYPEN.find(([v])=>v===typ)?.[2]||''} Welches Volk darauf steht, legst du beim Volk fest.</p>${textareaField('Notizen','notes',existing?.notes)}`,
     async(data,close,neu)=>{ if(!data.name.trim()) return alert('Bitte einen Namen eingeben.'); if(existing) await api('PUT','./api/scales/'+existing.id,data); else await api('POST','./api/scales',{...data, neueId:neu}); close(); if(after) after();
       if(data.url.trim() && data.url!==existing?.url) waageAbrufen(existing?.id||neu); },
     existing?async(close)=>{ if(!confirm('Waage löschen? Schon abgerufene Messwerte bleiben im Archiv.')) return; await api('DELETE','./api/scales/'+existing.id); close(); if(after) after(); }:null);

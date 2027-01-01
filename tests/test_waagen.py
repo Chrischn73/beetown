@@ -343,6 +343,107 @@ def test_csv_export(app, uhr, netz):
     assert app.request("GET", f"/api/waagen/{waage}/export.csv?jahr=abc")[0] == 400
 
 
+# ---------- Waagentyp und Hinweise ----------
+
+def eintragen(app, waage, *werte):
+    """werte = (ts, gewicht, akku)"""
+    con = app.db()
+    leer = (None,) * (len(app.server.MESSWERTE) - 7)
+    app.server.messwerte_speichern(con, waage, [(t, None, 10.0, None, None, None, g, a) + leer for t, g, a in werte])
+    con.commit(); con.close()
+
+
+def abgerufen(app, waage, fehler=""): app.server._waagen_status[waage] = {"zeit": "x", "fehler": fehler}
+
+
+@pytest.fixture(autouse=True)
+def status_leer(app):
+    app.server._waagen_status.clear(); yield; app.server._waagen_status.clear()
+
+
+def hinweise(app, waage):
+    w = next(x for x in app.get("/api/waagen") if x["id"] == waage)
+    return w["hinweise"]
+
+
+def test_stumm_mit_gewicht_nach_einem_tag_leer_nach_acht(app, uhr):
+    _, waage, _ = anlegen(app)
+    abgerufen(app, waage)
+    assert hinweise(app, waage) == [] and app.get("/api/waagen_hinweise") == []   # noch nie Messwerte
+    for gewicht, grenze in ((30.0, TAG), (None, 8 * TAG)):
+        eintragen(app, waage, (JETZT, gewicht, 4.08))
+        uhr.jetzt = JETZT + grenze
+        assert hinweise(app, waage) == []
+        uhr.jetzt += 1
+        text = "Seit 20.06.2026 12:00 keine Daten."
+        assert hinweise(app, waage) == [text]
+        assert app.get("/api/waagen_hinweise") == [{"waage": "DUO1", "voelker": ["7"], "texte": [text]}]
+        assert app.get("/api/waagen_voelker")[0]["hinweise"] == [text]
+    eintragen(app, waage, (uhr.jetzt, None, 4.08))   # Lebenszeichen: Hinweis verschwindet
+    assert hinweise(app, waage) == []
+
+
+def test_stumm_erst_nach_einem_abruf_und_mit_serverfehler(app, uhr):
+    _, waage, _ = anlegen(app)
+    eintragen(app, waage, (JETZT, 30.0, 4.08))
+    uhr.jetzt += 2 * TAG
+    assert hinweise(app, waage) == []   # BeeTown gerade erst gestartet, noch nichts abgerufen
+    abgerufen(app, waage, "Der Waagen-Server ist nicht erreichbar")
+    assert hinweise(app, waage) == ["Seit 20.06.2026 12:00 keine Daten. Der Waagen-Server ist nicht erreichbar."]
+    uhr.jetzt = JETZT + 60   # kurzer Ausfall: auf der Seite ja, auf der Startseite nein
+    assert hinweise(app, waage) == ["Der Waagen-Server ist nicht erreichbar"]
+    assert app.get("/api/waagen_hinweise") == []
+
+
+def test_akku_schwach(app, uhr):
+    _, waage, _ = anlegen(app)
+    for akku, text in ((3.85, []), (3.84, ["Akku schwach: 3,84 V. Unter 3,75 V sendet die Waage nicht mehr."]),
+                       (7.60, []), (7.52, ["Akku schwach: 7,52 V. Unter 7,50 V sendet die Waage nicht mehr."])):
+        eintragen(app, waage, (JETZT, 30.0, akku))
+        assert hinweise(app, waage) == text
+    assert app.get("/api/waagen_hinweise")[0]["texte"] == text
+    # Ausreisser in beide Richtungen aendern nichts, Werte vom Vortag zaehlen nicht
+    eintragen(app, waage, (JETZT - 2 * TAG, 30.0, 3.7), (JETZT - 7200, 30.0, 4.07), (JETZT - 3600, 30.0, 4.07), (JETZT, 30.0, 3.1))
+    assert hinweise(app, waage) == []
+    eintragen(app, waage, (JETZT - 3600, 30.0, 3.8), (JETZT - 7200, 30.0, 3.8), (JETZT, 30.0, 5.85))
+    assert hinweise(app, waage)[0].startswith("Akku schwach: 3,80 V")
+    eintragen(app, waage, *((JETZT - i * 3600, 30.0, None) for i in range(3)))
+    assert hinweise(app, waage) == []
+
+
+def test_waage_ohne_volk_und_geloeschte_warnen_nicht_auf_der_startseite(app, uhr):
+    _, waage, volk = anlegen(app)
+    eintragen(app, waage, (JETZT, 30.0, 3.8))
+    abgerufen(app, waage)
+    uhr.jetzt += 2 * TAG
+    assert len(app.get("/api/waagen_hinweise")[0]["texte"]) == 2
+    app.put(f"/api/colonies/{volk}", {"scaleId": ""})
+    assert app.get("/api/waagen_hinweise") == [] and len(hinweise(app, waage)) == 2
+    app.delete(f"/api/scales/{waage}")
+    assert hinweise(app, waage) == []
+
+
+def test_waagentyp(app, uhr, netz):
+    waage = app.post("/api/scales", {"name": "A", "url": "https://a.test/"})["id"]
+    assert app.get("/api/scales")[0]["typ"] == "beelogger"
+    app.put(f"/api/scales/{waage}", {"name": "A", "url": "https://a.test/", "typ": "andere"})
+    netz.seiten["beelogger.csv"] = seite([(JETZT, 12.0)])
+    assert "kennt BeeTown nicht" in app.post(f"/api/waagen/{waage}/abrufen")["fehler"] and netz.abrufe == []
+    assert hinweise(app, waage) == ["Diesen Waagentyp kennt BeeTown nicht"]
+    # fehlt der Typ in einem aelteren Backup, ist es eine beelogger-Waage
+    sicherung = app.get("/api/backup")
+    del sicherung["scales"][0]["typ"]
+    app.post("/api/restore", sicherung)
+    assert app.get("/api/scales")[0]["typ"] == "beelogger"
+
+
+def test_typ_wird_in_alter_datenbank_ergaenzt(app, uhr):
+    app.post("/api/scales", {"name": "alt"})
+    con = app.db(); con.execute("ALTER TABLE scales DROP COLUMN typ"); con.commit(); con.close()
+    app.server.init_db()
+    assert app.get("/api/scales")[0]["typ"] == "beelogger"
+
+
 # ---------- Backup ----------
 
 def test_zip_backup_mit_messwerten(app, uhr, netz, request):

@@ -4,7 +4,7 @@ BeeTown – kleiner Server (nur Python-Standardbibliothek).
 """
 
 import math, os, re, json, zlib, sqlite3, secrets, mimetypes, hashlib, hmac, html, time, http.client, http.cookies, gzip
-import shutil, socket, sys, tempfile, threading, traceback, unicodedata, zipfile
+import shutil, socket, statistics, sys, tempfile, threading, traceback, unicodedata, zipfile
 import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -532,7 +532,8 @@ SCHEMA = {
         Sp("oxalBlockAction"), Sp("varroaCount"), _int("varroaAnts"), Sp("createdAt"),
     ],
     "scales": [Sp("id"), Sp("name"), Sp("url"), Sp("notes"), Sp("createdAt"),
-               Sp("deletedAt")],  # entfernte Waage: bleibt wegen ihrer Messwerte stehen (seit v2.9.88)
+               Sp("deletedAt"),   # entfernte Waage: bleibt wegen ihrer Messwerte stehen (seit v2.9.88)
+               Sp("typ", "TEXT", "'beelogger'", std="beelogger")],  # siehe WAAGENTYPEN (seit v2.9.89)
     # Wann welche Waage unter welchem Volk stand. Volk, Standort und Koenigin stehen als Text
     # dabei: So stimmt das Archiv auch, wenn es das Volk laengst nicht mehr gibt (seit v2.9.88)
     "scale_periods": [Sp("id"), Sp("scaleId"), Sp("colonyId"), Sp("colonyName"), Sp("apiaryId"), Sp("apiaryName"),
@@ -1124,19 +1125,67 @@ def waage_abrufen(sid, url):
     finally: con.close()
 
 
+def beelogger_hinweise(con, sid, letzter, abgerufen):
+    """(seit wann stumm oder None, Akku-Hinweis oder ""). Die Grenzen folgen dem Logger-Sketch:
+    Mit Gewicht sendet er spaetestens nach 8 Stunden plus Nachtsperre. Ist die Waage leer, geht er
+    in den Ruhemodus und meldet sich nur alle 7 Tage."""
+    grenze = 8 * 86400 if letzter["weight"] is None else 86400
+    stumm = letzter["ts"] if abgerufen and jetzt_ts() - letzter["ts"] > grenze else None
+    # Median eines Tages: ein einzelner Wert vom USB-Netzteil (5,85 V) loest nichts aus
+    werte = [z[0] for z in con.execute("SELECT battery FROM scale_readings WHERE scaleId=? AND ts>? AND battery IS NOT NULL",
+                                       (sid, letzter["ts"] - 86400))]
+    if not werte: return stumm, ""
+    akku = statistics.median(werte)
+    # Eine oder zwei Li-Ion-Zellen: Hinweis, bevor der Logger zu senden aufhoert
+    warnung, ende = (3.85, 3.75) if akku < 6 else (7.6, 7.5)
+    if akku >= warnung: return stumm, ""
+    v = lambda x: f"{x:.2f}".replace(".", ",") + " V"
+    return stumm, f"Akku schwach: {v(akku)}. Unter {v(ende)} sendet die Waage nicht mehr."
+
+
+# Je Waagentyp: wie die Messwerte geholt werden und wann etwas nicht stimmt. Volk, Archiv und
+# Auswertung sind fuer alle gleich. Die Namen fuer die Auswahl stehen in WAAGEN_TYPEN in app.js.
+WAAGENTYPEN = {"beelogger": {"abrufen": waage_abrufen, "hinweise": beelogger_hinweise}}
+
+
+def waagen_hinweise(con, w, letzter):
+    """Hinweise zu einer Waage als fertige Saetze: (alle, davon auf die Startseite)."""
+    status = _waagen_status.get(w["id"], {})
+    fehler, typ = status.get("fehler", ""), WAAGENTYPEN.get(w["typ"])
+    if w["deletedAt"] or not typ: return ([fehler] if fehler and not w["deletedAt"] else []), []
+    stumm, akku = typ["hinweise"](con, w["id"], letzter, bool(status)) if letzter else (None, "")
+    wichtig = []
+    if stumm:
+        wichtig.append(f"Seit {datetime.fromtimestamp(stumm).strftime('%d.%m.%Y %H:%M')} keine Daten." + (f" {fehler}." if fehler else ""))
+    if akku: wichtig.append(akku)
+    return wichtig + ([fehler] if fehler and not stumm else []), wichtig
+
+
+def startseite_hinweise(con):
+    """Nur Waagen, auf denen ein Volk steht: eine Waage im Lager soll nicht dauernd warnen."""
+    erg = []
+    for w in rows(con, "SELECT * FROM scales WHERE COALESCE(deletedAt,'')='' ORDER BY name"):
+        voelker = [z[0] for z in con.execute("SELECT colonyName FROM scale_periods WHERE scaleId=? AND toTs=0 ORDER BY colonyName", (w["id"],))]
+        texte = waagen_hinweise(con, w, letzte_messung(con, [(w["id"], 0, IMMER)]))[1] if voelker else []
+        if texte: erg.append({"waage": w["name"], "voelker": voelker, "texte": texte})
+    return erg
+
+
 def waagen_abrufen(nur=None):
     """Alle Waagen (oder die eine) abrufen. Ein Fehler betrifft nur die jeweilige Waage."""
     with _waagen_lock:
         con = db()
         try:
             zeitraeume_abgleichen(con); con.commit()
-            waagen = con.execute("SELECT id,url FROM scales WHERE COALESCE(deletedAt,'')=''").fetchall()
+            waagen = con.execute("SELECT id,url,typ FROM scales WHERE COALESCE(deletedAt,'')=''").fetchall()
         finally: con.close()
         neu = 0
         for w in waagen:
             if nur not in (None, w["id"]) or not (w["url"] or "").strip(): continue
             fehler = ""
-            try: neu += waage_abrufen(w["id"], w["url"])
+            try:
+                if w["typ"] not in WAAGENTYPEN: raise ValueError("Diesen Waagentyp kennt BeeTown nicht")
+                neu += WAAGENTYPEN[w["typ"]]["abrufen"](w["id"], w["url"])
             except urllib.error.HTTPError as e: fehler = f"Der Waagen-Server meldet Fehler {e.code}"
             except ValueError as e: fehler = str(e)
             except (OSError, http.client.HTTPException): fehler = "Der Waagen-Server ist nicht erreichbar"
@@ -1302,9 +1351,11 @@ def waagen_uebersicht(con):
     erg = []
     for w in rows(con, "SELECT * FROM scales ORDER BY name"):
         teile, status = [(w["id"], 0, IMMER)], _waagen_status.get(w["id"], {})
+        letzter = letzte_messung(con, teile)
         erg.append({**w, "deletedAt": w["deletedAt"] or "",
                     "zeitraeume": [z for z in zeitraeume if z["scaleId"] == w["id"]],
-                    "letzter": letzte_messung(con, teile), "gewicht": letzte_messung(con, teile, "AND weight IS NOT NULL"),
+                    "letzter": letzter, "gewicht": letzte_messung(con, teile, "AND weight IS NOT NULL"),
+                    "hinweise": waagen_hinweise(con, w, letzter)[0],
                     "abgerufen": status.get("zeit", ""), "fehler": status.get("fehler", "")})
     return erg
 
@@ -1331,7 +1382,7 @@ def voelker_uebersicht(con, anzahl_tage=30):
                     "apiaryName": volk["ort"] if volk else neu["apiaryName"],
                     "scaleId": waage["id"] if waage else "", "scaleName": waage["name"] if waage else "",
                     "url": waage["url"] if waage else "",
-                    "fehler": _waagen_status.get(waage["id"], {}).get("fehler", "") if waage else "",
+                    "hinweise": waagen_hinweise(con, waage, letzte_messung(con, [(waage["id"], 0, IMMER)]))[0] if waage else [],
                     "zeitraeume": zeitraeume, "letzter": letzter,
                     "gewicht": letzte_messung(con, teile, "AND weight IS NOT NULL"),
                     "tage": tageswerte(con, teile, von, jetzt + 2 * 86400, eingriffe)})
@@ -2002,6 +2053,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/scales":
                 return self._json(rows(con,"SELECT * FROM scales WHERE COALESCE(deletedAt,'')='' ORDER BY name"))
             if path=="/api/waagen": return self._json(waagen_uebersicht(con))
+            if path=="/api/waagen_hinweise": return self._json(startseite_hinweise(con))
             if path=="/api/waagen_voelker":
                 try: tage=min(366,max(1,int((q.get("tage") or ["30"])[0])))
                 except ValueError: return self._err(400,"Ungültiger Zeitraum")

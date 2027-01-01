@@ -1017,6 +1017,11 @@ body.has-bottom-nav #app{padding-bottom:calc(5.5rem + var(--safe-bottom))}
 .wa-zeile{display:flex; flex-wrap:wrap; gap:.1rem .9rem; margin-top:.3rem; font-size:.88rem; color:var(--ink-soft)}
 .wa-zeile strong{color:var(--ink); font-variant-numeric:tabular-nums}
 .wa-fehler{color:var(--danger); font-size:.85rem; margin-top:.3rem}
+/* Startseite: stumme Waage oder schwacher Akku */
+.wa-start-hinweis{display:block; width:100%; margin:0 0 1rem; padding:.6rem .8rem; text-align:left; font:inherit; font-size:.9rem; cursor:pointer;
+  background:var(--warn-bg); color:var(--warn-ink); border:1px solid var(--warn-line); border-radius:var(--radius)}
+.wa-start-hinweis span{display:block}
+.wa-start-hinweis span + span{margin-top:.35rem}
 .wa-text{white-space:pre-line; overflow-wrap:anywhere}
 .wa-kopf{margin-bottom:.8rem}
 .wa-tabelle .num{text-align:right; font-variant-numeric:tabular-nums}
