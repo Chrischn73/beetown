@@ -1666,7 +1666,9 @@ def beuten_uebersicht(con):
                       "kg": None if fehlt else round(kg, 2), "kgHr": None if fehlt_hr else round(kg_hr, 2),
                       "fehlt": fehlt + [f for f in fehlt_hr if f not in fehlt],
                       "voelker": sum(v["setupId"] == x["id"] for v in voelker)})
-    return {"teile": list(teile.values()), "setups": sorted(liste, key=lambda x: x["name"]), "voelker": voelker}
+    vorgabe = con.execute("SELECT value FROM settings WHERE key='setupStandard'").fetchone()
+    return {"teile": list(teile.values()), "setups": sorted(liste, key=lambda x: x["name"]), "voelker": voelker,
+            "vorgabe": vorgabe["value"] if vorgabe and vorgabe["value"] in setups else ""}   # fuer neue Voelker (seit v3.0.02)
 
 
 def beutenteil_loeschen(con, tid):
@@ -2847,6 +2849,7 @@ class Handler(BaseHTTPRequestHandler):
             elif kind=="hive_setups":
                 con.execute("UPDATE colonies SET setupId='',beuteTeile='' WHERE setupId=?",(rid,))
                 con.execute("DELETE FROM hive_setups WHERE id=?",(rid,))
+                con.execute("DELETE FROM settings WHERE key='setupStandard' AND value=?",(rid,))
             elif kind=="honey_stir_batches":
                 ids=[]
                 for e in con.execute("SELECT photos FROM honey_stir_entries WHERE batchId=?",(rid,)).fetchall():

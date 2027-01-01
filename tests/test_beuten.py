@@ -152,3 +152,14 @@ def test_backup_behaelt_eigene_werte_und_geloeschte_setups(b):
     vorher = b.alles(); b.app.post("/api/restore", b.app.get("/api/backup"))
     assert b.alles() == vorher and b.leer(vid)["kg"] == 47.5
     b.app.server.init_db(); assert len(b.alles()["setups"]) == 1              # Neustart legt nichts nach
+
+
+def test_vorgabe_fuer_neue_voelker(b):
+    """Seit v3.0.02: eine Einstellung, die mit dem Setup verschwindet und im Backup bleibt."""
+    assert b.alles()["vorgabe"] == ""                                         # nichts vorausgewaehlt
+    sid = b.setup()["id"]; b.app.post("/api/settings", {"setupStandard": sid})
+    assert b.alles()["vorgabe"] == sid
+    b.app.post("/api/restore", b.app.get("/api/backup")); assert b.alles()["vorgabe"] == sid
+    b.app.delete(f"/api/hive_setups/{b.setup('10er Dadant')['id']}"); assert b.alles()["vorgabe"] == sid
+    b.app.delete(f"/api/hive_setups/{sid}"); assert b.alles()["vorgabe"] == ""
+    assert "setupStandard" not in b.app.get("/api/settings")

@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v3.0.01';
+const APP_VERSION = 'v3.0.02';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -2822,10 +2822,13 @@ async function colonyForm(apiaryId, existing) {
     apiGet('./api/scales'),
     existing ? null : apiGet('./api/settings').catch(()=>({})),
     apiGet('./api/beuten'),
+    existing ? null : apiGet('./api/apiaries'),
   ]));
   if(!geladen) return;
-  const [scales, einst, beuten] = geladen;
-  const setupVal = beuten.setups.some((s)=>s.id===existing?.setupId) ? existing.setupId : '';
+  const [scales, einst, beuten, orte] = geladen;
+  /* Neues Volk: das Setup aus der Vorgabe. Begattungskaesten nicht, die stehen in keiner normalen Beute */
+  const setupVal = !existing ? (isBkName(orte.find((a)=>a.id===apiaryId)?.name) ? '' : beuten.vorgabe)
+    : beuten.setups.some((s)=>s.id===existing.setupId) ? existing.setupId : '';
   const scaleOpts = [['','— keine —'], ...scales.map((s)=>[s.id, s.name])];
   const scaleVal = scales.some((s)=>s.id===existing?.scaleId) ? existing.scaleId : ''; // Waage geloescht -> keine
   let defaultZiel = existing?.zielGewicht || '';
@@ -7690,7 +7693,7 @@ async function renderBeuten() {
     $('#beu-rest').innerHTML = `
       <h2 class="section-h">2. Standardsetups</h2>
       <ul class="card-list">${d.setups.map(s=>`<li class="card" data-setup="${esc(s.id)}" role="button" tabindex="0" style="cursor:pointer"><div class="card-main">
-        <div class="card-title">${esc(s.name)}</div>
+        <div class="card-title">${esc(s.name)}${s.id===d.vorgabe?' <span class="badge">für neue Völker</span>':''}</div>
         <div class="card-sub card-sub-wrap">${s.kg!=null ? `ohne Honigraum <strong>${KG(s.kg)} kg</strong>` : ''}${s.kg!=null && s.kgHr!=null ? ` · je Honigraum ${KG(s.kgHr)} kg` : ''}${s.kg!=null||s.kgHr!=null?' · ':''}${s.voelker===1?'1 Volk':s.voelker+' Völker'}</div>
         ${s.fehlt.length ? `<div class="wa-fehler">⚠ ${fehltText(s.fehlt.length)}${s.fehlt.length<=3?': '+s.fehlt.map(esc).join(', '):''}</div>` : ''}</div></li>`).join('') || '<li class="card muted" style="justify-content:center">Noch kein Setup</li>'}</ul>
       <button type="button" class="btn btn-ghost block" id="beu-setup-neu" style="margin-top:.5rem">+ Setup</button>
@@ -7753,6 +7756,7 @@ function teilForm(d, teil, after) {
 function setupForm(d, setup, after) {
   const back = openModal(setup?'Setup bearbeiten':'Neues Setup', `
     ${field('Name','name',setup?.name,true)}
+    <label class="check-item" style="margin-top:.6rem"><input type="checkbox" id="beu-vorgabe" ${setup&&setup.id===d.vorgabe?'checked':''}><span>Vorgabe für neue Völker</span></label>
     <p class="muted small">Wie viele Stück gehören dazu? Die Spalte „je HR“ zählt für jeden Honigraum, der beim Volk eingetragen ist.</p>
     ${anzahlTabelle(d.teile, [['b','Beute',setup?.teile||[]], ['h','je HR',setup?.hrTeile||[]]])}
     <div class="beu-summe" aria-live="polite"></div>`,
@@ -7762,6 +7766,9 @@ function setupForm(d, setup, after) {
       if(!teile.length) return alert('Bitte mindestens ein Teil in der Spalte „Beute“ eintragen.');
       const werte = {name:data.name.trim(), teile:JSON.stringify(teile), hrTeile:JSON.stringify(hrTeile)};
       if(setup) await api('PUT','./api/hive_setups/'+setup.id, werte); else await api('POST','./api/hive_setups', {...werte, neueId:neu});
+      /* Nur eines kann die Vorgabe sein: Ein neuer Haken loest den bisherigen ab */
+      const id = setup?.id||neu, vorgabe = back.querySelector('#beu-vorgabe').checked;
+      if(vorgabe !== (id===d.vorgabe)) await api('POST','./api/settings',{setupStandard:vorgabe?id:''});
       close(); after();
     },
     setup ? async(close)=>{
