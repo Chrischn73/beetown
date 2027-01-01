@@ -523,6 +523,7 @@ SCHEMA = {
         Sp("honigRaeume", std="[]"), Sp("umlarvDate"), Sp("weiselprobeDate"), Sp("kaefigungDate"),
         Sp("koeniginFreiDate"), Sp("currentWeight"), Sp("currentWeightDate"), Sp("zielGewicht"),
         Sp("oxalBlockStage"), Sp("oxalBlockStartAt"), Sp("oxalBlockLastAt"),
+        Sp("leerGewicht"),  # Beute samt Waben und Bienen ohne Futter, fuer die Reichweite (seit v2.9.90)
     ],
     "entries": [
         Sp("id"), Sp("colonyId"), Sp("date"), Sp("type"), Sp("notes"),
@@ -1168,6 +1169,9 @@ def startseite_hinweise(con):
         voelker = [z[0] for z in con.execute("SELECT colonyName FROM scale_periods WHERE scaleId=? AND toTs=0 ORDER BY colonyName", (w["id"],))]
         texte = waagen_hinweise(con, w, letzte_messung(con, [(w["id"], 0, IMMER)]))[1] if voelker else []
         if texte: erg.append({"waage": w["name"], "voelker": voelker, "texte": texte})
+        for z in con.execute("SELECT colonyId,colonyName FROM scale_periods WHERE scaleId=? AND toTs=0 ORDER BY colonyName", (w["id"],)).fetchall():
+            wichtig = volk_lage(con, z["colonyId"], rows(con, ZEITRAEUME_SQL + "WHERE p.colonyId=?", (z["colonyId"],)))["wichtig"]
+            if wichtig: erg.append({"waage": w["name"], "voelker": [z["colonyName"]], "texte": wichtig})
     return erg
 
 
@@ -1284,7 +1288,7 @@ def tageswerte(con, teile, von, bis, eingriffstage=()):
     """Je Kalendertag das letzte Gewicht und die Zunahme gegenueber dem Vortag. Abends sind die
     Flugbienen zu Hause, deshalb Tagesende gegen Tagesende. Fehlt der Vortag, bleibt die Zunahme leer,
     ebenso am Tag eines Waagenwechsels: zwei Waagen zeigen nie genau dasselbe.
-    eingriff: Honigraum, Ernte oder Futter statt Tracht - die App zaehlt den Tag nicht mit."""
+    eingriff: Honigraum, Ernte oder Futter statt Tracht, siehe bereinigte_tage()."""
     erg = []
     for sid, a, b in teile:
         vortag = None
@@ -1377,21 +1381,21 @@ def voelker_uebersicht(con, anzahl_tage=30):
         volk = con.execute("SELECT c.name,COALESCE(a.name,'') AS ort FROM colonies c LEFT JOIN apiaries a ON a.id=c.apiaryId "
                            "WHERE c.id=? AND c.archived=0", (cid,)).fetchone()
         waage = offen and con.execute("SELECT * FROM scales WHERE id=?", (offen["scaleId"],)).fetchone()
-        eingriffe = {e["tag"] for e in waage_ereignisse(con, zeitraeume, _tag(von), _tag(jetzt))}
+        lage = volk_lage(con, cid, zeitraeume) if offen else {"tracht": None, "futter": None, "hinweise": []}
         erg.append({"id": cid, "name": volk["name"] if volk else neu["colonyName"],
+                    "apiaryId": neu["apiaryId"] if volk else "", "tracht": lage["tracht"], "futter": lage["futter"],
                     "apiaryName": volk["ort"] if volk else neu["apiaryName"],
                     "scaleId": waage["id"] if waage else "", "scaleName": waage["name"] if waage else "",
                     "url": waage["url"] if waage else "",
-                    "hinweise": waagen_hinweise(con, waage, letzte_messung(con, [(waage["id"], 0, IMMER)]))[0] if waage else [],
+                    "hinweise": waagen_hinweise(con, waage, letzte_messung(con, [(waage["id"], 0, IMMER)]))[0] + lage["hinweise"] if waage else [],
                     "zeitraeume": zeitraeume, "letzter": letzter,
                     "gewicht": letzte_messung(con, teile, "AND weight IS NOT NULL"),
-                    "tage": tageswerte(con, teile, von, jetzt + 2 * 86400, eingriffe)})
+                    "tage": bereinigte_tage(con, teile, zeitraeume, von, jetzt + 2 * 86400)[0]})
     return erg
 
 
 def reihe_details(con, teile, zeitraeume, von, bis):
     ereignisse = waage_ereignisse(con, zeitraeume, _tag(von), _tag(bis - 1))
-    eingriffe = {e["tag"] for e in ereignisse}
     namen = {z["scaleId"]: z["scaleName"] for z in zeitraeume}
     for (alt, _, _), (neu, seit, _) in zip(teile, teile[1:]):
         if alt != neu and von <= seit < bis:
@@ -1401,8 +1405,166 @@ def reihe_details(con, teile, zeitraeume, von, bis):
     return {"zeitraeume": zeitraeume, "von": von, "bis": bis,
             "messwerte": {"von": min((g[0] for g in grenzen), default=None), "bis": max((g[1] for g in grenzen), default=None),
                           "anzahl": sum(g[2] for g in grenzen)},
-            **messreihe(con, teile, von, bis), "tage": tageswerte(con, teile, von, bis, eingriffe),
+            **messreihe(con, teile, von, bis), "tage": bereinigte_tage(con, teile, zeitraeume, von, bis)[0],
             "ereignisse": sorted(ereignisse, key=lambda e: e["tag"])}
+
+
+# ---------------------------------------------------------------------------
+# Auswertung je Volk (seit v2.9.90). Startwerte nach Lehrbuch und Logger-Takt, noch nicht an
+# einer echten Saison geeicht - zum Nachstellen stehen sie alle hier.
+SPRUNG_AB_KG, SPRUNG_KG_JE_H = 1.0, 2.0   # schneller traegt kein Volk ein, also Eingriff oder Schwarm
+SPRUNG_FENSTER_S = 3 * 3600               # laengster Abstand zweier Messwerte, zugleich Dauer eines Eingriffs
+SCHWARM_KG, SCHWARM_MONATE, SCHWARM_UHR = (1.0, 4.0), range(4, 9), range(8, 19)
+TRACHT_TAG_KG, TRACHT_PAUSE_TAGE, TRACHT_MIN_TAGE, TRACHT_MIN_KG = 0.5, 4, 3, 3.0
+TRACHT_MONATE = range(3, 10)              # im Winter ist ein Zuwachs Schnee oder Regen
+VERBRAUCH_TAGE, VERBRAUCH_MIN_TAGE = 28, 14
+FUTTER_KNAPP_KG = 5.0
+LAGE_TAGE = 120
+# Diese Eintraege aendern das Gewicht nicht und erklaeren deshalb keinen Sprung
+NUR_MESSUNG = ("Varroa-Zählung", "Gewichtserfassung", "Gewichtskontrolle")
+
+
+def eingriffstage(ereignisse):
+    def zaehlt(text):
+        teile = text.split(" · ")
+        return teile[0] not in NUR_MESSUNG or any(t.startswith(("Fütterung", "Honigraum", "Demaree")) for t in teile)
+    return {e["tag"] for e in ereignisse if zaehlt(e["text"])}
+
+
+def spruenge(con, teile, von, bis):
+    """Ploetzliche, bleibende Gewichtsaenderungen: [{"ts","tag","kg","abends"}]. Wird die Beute nur
+    angehoben, hebt sich die Gruppe wieder auf. abends: letztes Gewicht des Tages minus Gewicht davor."""
+    erg = []
+    for sid, a, b in teile:
+        a, b = max(a, von), min(b, bis)
+        gruppen = []
+        for z in con.execute("""
+                SELECT * FROM (SELECT ts,weight,LAG(ts) OVER w AS vts,LAG(weight) OVER w AS vg FROM scale_readings
+                WHERE scaleId=? AND ts>=? AND ts<? AND weight IS NOT NULL WINDOW w AS (ORDER BY ts))
+                WHERE ts-vts<=? AND ABS(weight-vg)>=MAX(?,?*(ts-vts)/3600.0) ORDER BY ts""",
+                (sid, a, b, SPRUNG_FENSTER_S, SPRUNG_AB_KG, SPRUNG_KG_JE_H)).fetchall():
+            if gruppen and z["ts"] - gruppen[-1][-1]["ts"] <= SPRUNG_FENSTER_S: gruppen[-1].append(z)
+            else: gruppen.append([z])
+        for g in gruppen:
+            kg = round(g[-1]["weight"] - g[0]["vg"], 2)
+            werte = lambda wo, t: [x[0] for x in con.execute(
+                f"SELECT weight FROM scale_readings WHERE scaleId=? AND ts>=? AND ts<? AND weight IS NOT NULL AND {wo} LIMIT 3", (sid, a, b, t))]
+            davor, danach = werte("ts<=? ORDER BY ts DESC", g[0]["vts"]), werte("ts>=? ORDER BY ts", g[-1]["ts"])
+            if len(danach) < 2 or abs(kg) < SPRUNG_AB_KG: continue   # noch offen oder nur angehoben
+            bleibt = statistics.median(danach) - statistics.median(davor)
+            if abs(bleibt) < SPRUNG_AB_KG or bleibt * kg < 0: continue
+            tag = _tag(g[0]["ts"])
+            abend = con.execute("SELECT weight FROM scale_readings WHERE scaleId=? AND ts>=? AND ts<? AND weight IS NOT NULL "
+                                "AND date(ts,'unixepoch','localtime')=? ORDER BY ts DESC LIMIT 1", (sid, a, b, tag)).fetchone()
+            erg.append({"ts": g[0]["ts"], "tag": tag, "kg": kg, "abends": round(abend[0] - g[0]["vg"], 2)})
+    return erg
+
+
+def bereinigte_tage(con, teile, zeitraeume, von, bis):
+    """(Tageswerte, Auffaelligkeiten ohne Stockkarten-Eintrag). Aus diff sind Ernte, Honigraum, Futter
+    und andere Spruenge herausgerechnet, der Zuwachs des Tages bleibt; eingriff = True markiert das.
+    Laesst sich der Sprung nicht abgrenzen (zu wenige Messwerte), ist diff an so einem Tag leer."""
+    bekannt = eingriffstage(waage_ereignisse(con, zeitraeume, _tag(von), _tag(bis - 1)))
+    abzug, auffaellig = {}, []
+    for sp in spruenge(con, teile, von, bis):
+        t, art = datetime.fromtimestamp(sp["ts"]), ""
+        if sp["tag"] not in bekannt:
+            # Flugbienen kommen bis abends zurueck, ein Schwarm nicht
+            if (SCHWARM_KG[0] <= -sp["kg"] <= SCHWARM_KG[1] and t.month in SCHWARM_MONATE and t.hour in SCHWARM_UHR
+                    and sp["abends"] <= sp["kg"] / 2): art = "schwarm"
+            elif abs(sp["kg"]) >= EINGRIFF_AB_KG: art = "sprung"
+            else: continue   # zu klein fuer eine Nachfrage, bleibt im Zuwachs
+            auffaellig.append({"art": art, "ts": sp["ts"], "tag": sp["tag"], "kg": sp["kg"]})
+        abzug[sp["tag"]] = abzug.get(sp["tag"], 0) + sp["kg"]
+    tage = tageswerte(con, teile, von, bis, bekannt)
+    for t in tage:
+        if t["diff"] is not None and t["tag"] in abzug:
+            t["diff"], t["eingriff"] = round(t["diff"] - abzug[t["tag"]], 3), True
+        elif t["eingriff"]: t["diff"] = None
+    return tage, auffaellig
+
+
+def _tage_zwischen(a, b): return (datetime.fromisoformat(b) - datetime.fromisoformat(a)).days
+
+
+def trachten(tage, heute_iso):
+    """Zusammenhaengende Zeiten mit Eintrag: mindestens 3 Trachttage, hoechstens 4 Tage Pause dazwischen."""
+    gruppen = []
+    for t in tage:
+        if t["diff"] is None or t["diff"] < TRACHT_TAG_KG or int(t["tag"][5:7]) not in TRACHT_MONATE: continue
+        if gruppen and _tage_zwischen(gruppen[-1][-1]["tag"], t["tag"]) <= TRACHT_PAUSE_TAGE + 1: gruppen[-1].append(t)
+        else: gruppen.append([t])
+    erg = []
+    for g in gruppen:
+        von, bis = g[0]["tag"], g[-1]["tag"]
+        kg = sum(t["diff"] for t in tage if t["diff"] is not None and von <= t["tag"] <= bis)
+        if len(g) < TRACHT_MIN_TAGE or kg < TRACHT_MIN_KG: continue
+        bester = max(g, key=lambda t: t["diff"])
+        erg.append({"von": von, "bis": bis, "kg": round(kg, 1), "trachttage": len(g),
+                    "laeuft": _tage_zwischen(bis, heute_iso) <= TRACHT_PAUSE_TAGE,
+                    "besterTag": bester["tag"], "besterKg": round(bester["diff"], 1)})
+    return erg
+
+
+def _jahresgrenzen(jahr): return tuple(int(datetime(j, 1, 1).timestamp()) for j in (jahr, jahr + 1))
+
+
+def auswertung_jahr(con, zeitraeume, jahr):
+    """Saison (Maerz bis September), Trachten, Monate und Auffaelligkeiten eines Kalenderjahrs."""
+    tage, auffaellig = bereinigte_tage(con, abschnitte(zeitraeume), zeitraeume, *_jahresgrenzen(jahr))
+    gewertet = [t for t in tage if t["diff"] is not None]
+    saison = [t for t in gewertet if int(t["tag"][5:7]) in TRACHT_MONATE]
+    bester = max(saison, key=lambda t: t["diff"], default=None)
+    monate = {}
+    for t in gewertet: monate.setdefault(int(t["tag"][5:7]), []).append(t["diff"])
+    return {"jahr": jahr, "trachten": trachten(tage, _tag(jetzt_ts())), "auffaellig": auffaellig,
+            "saison": {"kg": round(sum(t["diff"] for t in saison), 1), "tage": len(saison),
+                       "trachttage": sum(t["diff"] >= TRACHT_TAG_KG for t in saison),
+                       "besterTag": bester["tag"] if bester else "", "besterKg": round(bester["diff"], 1) if bester else None},
+            "monate": [{"monat": m, "kg": round(sum(w), 1), "tage": len(w)} for m, w in sorted(monate.items())]}
+
+
+def volk_lage(con, cid, zeitraeume):
+    """Stand heute: laufende Tracht, Futterverbrauch, Reichweite und was eine Nachfrage wert ist."""
+    jetzt = jetzt_ts()
+    tage, auffaellig = bereinigte_tage(con, abschnitte(zeitraeume), zeitraeume, jetzt - LAGE_TAGE * 86400, jetzt + 2 * 86400)
+    heute_iso = _tag(jetzt)
+    tracht = next((t for t in trachten(tage, heute_iso) if t["laeuft"]), None)
+    letzte = [t["diff"] for t in tage if t["diff"] is not None and _tage_zwischen(t["tag"], heute_iso) <= VERBRAUCH_TAGE]
+    futter = {"verbrauch": None, "vorrat": None, "reichtBis": ""}
+    if not tracht and len(letzte) >= VERBRAUCH_MIN_TAGE and sum(letzte) < 0:
+        futter["verbrauch"] = round(-sum(letzte) / len(letzte), 3)
+    z = con.execute("SELECT leerGewicht FROM colonies WHERE id=?", (cid,)).fetchone()
+    try: leer = float(str(z["leerGewicht"] or "").replace(",", ".")) if z else 0
+    except ValueError: leer = 0
+    futter["leerGewicht"] = leer or None
+    aktuell = tage[-1] if tage and _tage_zwischen(tage[-1]["tag"], heute_iso) <= 2 else None
+    if leer > 0 and aktuell:
+        futter["vorrat"] = round(max(0, aktuell["gewicht"] - leer), 1)
+        if futter["verbrauch"]:
+            bis = min(3650, futter["vorrat"] / futter["verbrauch"])
+            futter["reichtBis"] = _tag(jetzt + bis * 86400)
+    texte, wichtig = [], []
+    for a in auffaellig:
+        alter, t = _tage_zwischen(a["tag"], heute_iso), datetime.fromtimestamp(a["ts"]).strftime("%d.%m. um %H:%M")
+        menge = f"{abs(a['kg']):.1f}".replace(".", ",") + " kg " + ("weniger" if a["kg"] < 0 else "mehr")
+        if a["art"] == "schwarm" and alter <= 7: wichtig.append(f"Schwarmverdacht: am {t} plötzlich {menge}, ohne Eintrag in der Stockkarte.")
+        elif a["art"] == "sprung" and alter <= 14: texte.append(f"Am {t} plötzlich {menge}, ohne Eintrag in der Stockkarte. Was war da?")
+    if futter["vorrat"] is not None and futter["vorrat"] < FUTTER_KNAPP_KG and not tracht:
+        wichtig.append("Futter knapp: noch etwa " + f"{futter['vorrat']:.1f}".replace(".", ",") + " kg.")
+    return {"tracht": tracht, "futter": futter, "hinweise": wichtig + texte, "wichtig": wichtig}
+
+
+def saison_vergleich(con):
+    """Alle Voelker nebeneinander, juengste Saison mit Messwerten."""
+    je_volk = {}
+    for z in rows(con, ZEITRAEUME_SQL + "ORDER BY p.fromTs DESC"): je_volk.setdefault(z["colonyId"], []).append(z)
+    dieses = datetime.fromtimestamp(jetzt_ts()).year
+    for jahr in (dieses, dieses - 1):
+        erg = [{"id": cid, **auswertung_jahr(con, zr, jahr)["saison"]} for cid, zr in je_volk.items()]
+        erg = [e for e in erg if e["tage"]]
+        if erg: return {"jahr": jahr, "voelker": erg}
+    return {"jahr": dieses, "voelker": []}
 
 
 WAAGE_CSV_KOPF = ("Datum", "Volk", "Standort", "Königin Jahr", "Königin Nr.", "Waage", "Gewicht kg", "Außentemperatur °C",
@@ -2054,11 +2216,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(rows(con,"SELECT * FROM scales WHERE COALESCE(deletedAt,'')='' ORDER BY name"))
             if path=="/api/waagen": return self._json(waagen_uebersicht(con))
             if path=="/api/waagen_hinweise": return self._json(startseite_hinweise(con))
+            if path=="/api/waagen_vergleich": return self._json(saison_vergleich(con))
             if path=="/api/waagen_voelker":
                 try: tage=min(366,max(1,int((q.get("tage") or ["30"])[0])))
                 except ValueError: return self._err(400,"Ungültiger Zeitraum")
                 return self._json(voelker_uebersicht(con,tage))
-            m=re.match(r"^/api/waagen(_voelker)?/([^/]+?)(/export\.csv)?$",path)
+            m=re.match(r"^/api/waagen(_voelker)?/([^/]+?)(/export\.csv|/auswertung)?$",path)
             if m:
                 rid=m.group(2)
                 zeitraeume=rows(con,ZEITRAEUME_SQL+f"WHERE p.{'colonyId' if m.group(1) else 'scaleId'}=? ORDER BY p.fromTs DESC",(rid,))
@@ -2069,6 +2232,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     w=con.execute("SELECT * FROM scales WHERE id=?",(rid,)).fetchone()
                     if not w: return self._err(404,"Diese Waage gibt es nicht (mehr)")
+                    if m.group(3)=="/auswertung": return self._err(404,"Die Auswertung gibt es nur je Volk")
                     teile,titel,namen=[(rid,0,IMMER)],w["name"] or "",{rid:w["name"]}
                 try:
                     if m.group(3):
@@ -2079,6 +2243,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not 0<=von<bis<=4102444800: raise ValueError
                 except ValueError: return self._err(400,"Ungültiger Zeitraum")
                 if not m.group(3): return self._json(reihe_details(con,teile,zeitraeume,von,bis))
+                if m.group(3)=="/auswertung": return self._json(auswertung_jahr(con,zeitraeume,jahr))
                 daten=waage_csv(con,teile,zeitraeume,namen,jahr)
                 name=re.sub(r"[^A-Za-z0-9_-]+","-",titel).strip("-") or "Messwerte"
                 self.send_response(200)

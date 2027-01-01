@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v2.9.89';
+const APP_VERSION = 'v2.9.90';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -7333,8 +7333,8 @@ const tagVon = (iso) => new Date(iso+'T12:00:00');
 const isoTag = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 const tagKurz = (iso) => tagVon(iso).toLocaleDateString('de-DE', {weekday:'short', day:'2-digit', month:'2-digit'});
 const tsText = (ts) => fmtDateTime(new Date(ts*1000).toISOString());
-/* Tage mit Eingriff (Ernte, Honigraum, Futter) zaehlen nicht als Zuwachs */
-const tageSumme = (tage) => { const w = tage.filter(t=>t.diff!=null && !t.eingriff); return w.length ? w.reduce((x,t)=>x+t.diff, 0) : null; };
+/* Ernte, Honigraum, Futter und andere Spruenge hat der Server aus diff schon herausgerechnet */
+const tageSumme = (tage) => { const w = tage.filter(t=>t.diff!=null); return w.length ? w.reduce((x,t)=>x+t.diff, 0) : null; };
 /* Volk und Standort, die gerade auf der Waage stehen */
 const waageVoelker = (w) => w.zeitraeume.filter(z=>!z.toTs);
 const waageVolkText = (w) => waageVoelker(w).map(z=>[z.colonyName, z.apiaryName].filter(Boolean).join(' · ')).join(' / ');
@@ -7362,11 +7362,11 @@ async function waageUmhaengen(scaleId, eigeneId, scales) {
 
 /* ---------- Uebersicht: Voelker auf Waagen, darunter die Geraete ---------- */
 let waagenTage = 14;
-const EINGRIFF_HINWEIS = '* Sprung ab 3 kg an einem Tag mit Stockkarten-Eintrag (Ernte, Honigraum, Futter): zählt nicht in Summe und Zuwachs.';
+const EINGRIFF_HINWEIS = '* Ernte, Honigraum, Futter oder ein anderer Sprung ist herausgerechnet.';
 async function renderWaagen() {
   const veraltet = ansichtBeginnt();
   setHeader('Waagen', true);
-  const [waagen, voelker] = await Promise.all([apiGet('./api/waagen'), apiGet('./api/waagen_voelker?tage=' + Math.max(8, waagenTage))]);
+  const [waagen, voelker, vergleich] = await Promise.all([apiGet('./api/waagen'), apiGet('./api/waagen_voelker?tage=' + Math.max(8, waagenTage)), apiGet('./api/waagen_vergleich')]);
   if(veraltet()) return;
   voelker.sort((a,b)=>a.name.localeCompare(b.name,'de',{numeric:true}) || a.apiaryName.localeCompare(b.apiaryName,'de'));
   const aktiv = waagen.filter(w=>!w.deletedAt), frueher = waagen.filter(w=>w.deletedAt);
@@ -7383,6 +7383,7 @@ async function renderWaagen() {
         <div class="card-title">${esc(v.name)}</div>
         <div class="card-sub card-sub-wrap">${[v.apiaryName, v.scaleName && '⚖️ '+v.scaleName].filter(Boolean).map(esc).join(' · ')}${mit?` (zusammen mit ${esc(mit)})`:''}</div>
         ${v.scaleId && v.letzter ? `<div class="wa-zeile"><span>heute <strong>${kgDiff(v.tage.find(t=>t.tag===heuteIso)?.diff)}</strong></span><span>7 Tage <strong>${kgDiff(tageSumme(v.tage.filter(t=>t.tag>=abIso(7))))}</strong></span></div>` : ''}
+        ${v.tracht ? `<div class="wa-tracht">🌼 ${trachtText(v.tracht)}</div>` : ''}
         ${v.letzter ? standText(v) : '<div class="muted small">Noch keine Messwerte</div>'}
         ${waageHinweise(v)}
       </div>${v.scaleId ? gewicht(v) : ''}</li>`;
@@ -7402,7 +7403,7 @@ async function renderWaagen() {
     const mit = voelker.filter(v=>v.scaleId ? v.gewicht : v.tage.some(t=>t.tag>=tage[tage.length-1]));
     if(!mit.length) return '';
     const wert = mit.map(v=>new Map(v.tage.map(t=>[t.tag, t])));
-    const zahl = (t) => t && !t.eingriff ? t.diff : null;
+    const zahl = (t) => t ? t.diff : null;
     const zelle = (v) => `<td class="num${v!=null&&v<=-0.5?' wa-minus':''}">${kgDiff(v)}</td>`;
     const zusammen = (werte) => { const da=werte.filter(v=>v!=null); return da.length ? da.reduce((a,b)=>a+b,0) : null; };
     /* Zwei Voelker auf einer Waage: ihr gemeinsames Gewicht zaehlt in "Alle" nur einmal */
@@ -7420,6 +7421,16 @@ async function renderWaagen() {
       <p class="muted small">Letztes Gewicht des Tages minus letztes Gewicht des Vortags. „–“: an einem der beiden Tage fehlt das Gewicht, oder die Waage wurde gewechselt.${zeilen.flat().some(t=>t?.eingriff)?' '+EINGRIFF_HINWEIS:''}</p>`;
   };
 
+  /* Saison nebeneinander: Eingriffe und Spruenge sind herausgerechnet */
+  const vergleichHTML = () => {
+    const z = vergleich.voelker.map(x=>({...x, v:voelker.find(v=>v.id===x.id)})).filter(x=>x.v).sort((a,b)=>b.kg-a.kg);
+    return !z.length ? '' : `<h2 class="section-h">Saison ${vergleich.jahr} im Vergleich</h2>
+      <div class="table-wrap"><table class="data-table data-table-compact wa-tabelle">
+        <thead><tr><th>Volk</th><th class="num">Zuwachs kg</th><th class="num">Tracht&shy;tage</th><th class="num">Bester Tag</th><th class="num">Tage mit Daten</th></tr></thead>
+        <tbody>${z.map(x=>`<tr><th scope="row">${esc(x.v.name)}</th><td class="num"><strong>${kgDiff(x.kg)}</strong></td><td class="num">${x.trachttage}</td><td class="num">${x.besterKg>0?`${kgDiff(x.besterKg)}<small class="wa-klein">${tagKurz(x.besterTag)}</small>`:'–'}</td><td class="num">${x.tage}</td></tr>`).join('')}</tbody></table></div>
+      <p class="muted small">März bis September. Ernte, Honigräume, Futter und andere Sprünge sind herausgerechnet.</p>`;
+  };
+
   const liste = (titel, karten) => karten.length ? `<h2 class="section-h">${titel}</h2><ul class="card-list">${karten.join('')}</ul>` : '';
   app.innerHTML = `
     ${aktiv.some(w=>w.url)?'<div class="toolbar"><button class="btn btn-ghost" id="wa-abrufen">↻ Jetzt abrufen</button></div>':''}
@@ -7427,6 +7438,7 @@ async function renderWaagen() {
     ${liste('Völker auf Waagen', drauf.map(volkKarte))}
     ${aktiv.length && !drauf.length ? '<p class="muted">Noch kein Volk steht auf einer Waage. Die Waage wählst du beim Volk unter „Bearbeiten“ aus.</p>' : ''}
     ${liste('Früher auf einer Waage', ehemals.map(volkKarte))}
+    ${vergleichHTML()}
     ${liste('Waagen', aktiv.map(waageKarte)) || emptyState('Noch keine Waagen','Trage deine erste beelogger-Waage ein.')}
     <button class="btn btn-ghost block" id="wa-neu">+ Waage</button>
     ${liste('Frühere Waagen', frueher.map(waageKarte))}`;
@@ -7488,14 +7500,15 @@ async function renderWaage() {
   const art = nav.waageArt || 'woche';
   const versatz = nav.waageVersatz ?? (w.letzter ? waageVersatzFuer(art, w.letzter.ts) : 0);
   const zr = waageZeitraum(art, versatz);
-  const d = await apiGet(`${pfad}/${w.id}?von=${zr.von}&bis=${zr.bis}`);
+  const auswertJahr = new Date((zr.bis-3600)*1000).getFullYear();
+  const [d, a] = await Promise.all([apiGet(`${pfad}/${w.id}?von=${zr.von}&bis=${zr.bis}`), volk ? apiGet(`${pfad}/${w.id}/auswertung?jahr=${auswertJahr}`) : null]);
   if(veraltet()) return;
   setHeader(w.name, true);
 
   const zeige = (a, v) => { nav.waageArt=a; nav.waageVersatz=v; renderWaage(); };
   const gewichte = d.punkte.filter(p=>p[1]!=null);
   const zuwachs = tageSumme(d.tage);
-  const beste = d.tage.filter(t=>t.diff!=null && !t.eingriff).sort((a,b)=>b.diff-a.diff)[0];
+  const beste = d.tage.filter(t=>t.diff!=null).sort((a,b)=>b.diff-a.diff)[0];
   const kachel = (titel, wert, zusatz='') => `<div class="wa-kachel"><span>${titel}</span><strong>${wert}</strong><small>${zusatz}</small></div>`;
   const jahre = [];
   if(d.messwerte.anzahl) for(let j=new Date(d.messwerte.bis*1000).getFullYear(); j>=new Date(d.messwerte.von*1000).getFullYear(); j--) jahre.push(j);
@@ -7524,6 +7537,7 @@ async function renderWaage() {
         <div class="table-wrap"><table class="data-table data-table-compact wa-tabelle"><thead><tr><th>Tag</th><th class="num">Gewicht kg</th><th class="num">Zuwachs kg</th></tr></thead>
         <tbody>${[...d.tage].reverse().map(t=>`<tr><th scope="row">${tagKurz(t.tag)}</th><td class="num">${KG(t.gewicht,2)}</td><td class="num${t.eingriff?' muted':t.diff<=-0.5?' wa-minus':''}">${kgDiff(t.diff,2)}${t.eingriff?'*':''}</td></tr>`).join('')}</tbody></table></div>${d.tage.some(t=>t.eingriff)?`<p class="muted small">${EINGRIFF_HINWEIS}</p>`:''}</details>`:''}`
       : emptyState('Keine Messwerte','In diesem Zeitraum wurde nichts gemeldet.')}
+    ${volk ? waageAuswertung(w, a) : ''}
     ${d.ereignisse.length ? `<h2 class="section-h">Eingriffe im Zeitraum</h2>
       <ul class="card-list">${[...d.ereignisse].reverse().map(e=>`<li class="card"><div class="card-main"><div class="muted small">${tagKurz(e.tag)}${!volk&&e.volk?' · '+esc(e.volk):''}</div><div class="wa-text">${esc(e.text)}</div></div></li>`).join('')}</ul>` : ''}
     <h2 class="section-h">${volk?'Waagen dieses Volks':'Völker auf dieser Waage'}</h2>
@@ -7551,16 +7565,59 @@ async function renderWaage() {
     const nebenluecke = lang ? 1.5*86400 : Math.max(6*3600, 3*d.schritt);
     const basis = {von:zr.von, bis:zr.bis, art, luecke:Math.max(6*3600, 3*d.schritt)};
     if(gewichte.length) waageKurve('#wa-k-gewicht', {...basis, titel:'Gewicht (kg)', punkte:d.punkte.map(p=>[p[0],p[1]]), farbe:'var(--wa-gewicht)', stellen:2, einheit:'kg', hoehe:210, ereignisse:d.ereignisse});
-    if(d.tage.some(t=>t.diff!=null && !t.eingriff)) waageBalken('#wa-k-tage', {...basis, titel:'Zuwachs pro Tag (kg)', tage:d.tage});
+    if(d.tage.some(t=>t.diff!=null)) waageBalken('#wa-k-tage', {...basis, titel:'Zuwachs pro Tag (kg)', tage:d.tage});
     if(d.punkte.some(p=>p[2]!=null)) waageKurve('#wa-k-temp', {...basis, luecke:nebenluecke, titel:'Außentemperatur (°C)'+mittel, nurTag:lang, punkte:reihe(2), farbe:'var(--wa-temp)', stellen:1, einheit:'°C', hoehe:140});
     if(d.punkte.some(p=>p[3]!=null)) waageKurve('#wa-k-akku', {...basis, luecke:nebenluecke, titel:'Akku (V)'+mittel, nurTag:lang, punkte:reihe(3), farbe:'var(--ink-soft)', stellen:2, einheit:'V', hoehe:120, minSpanne:0.4});
   }
   app.querySelectorAll('[data-art]').forEach(b=>b.onclick=()=>zeige(b.dataset.art, w.letzter?waageVersatzFuer(b.dataset.art, Math.min(w.letzter.ts, zr.bis-1)):0));
   $('#wa-zurueck').onclick = () => zeige(art, versatz+1);
   $('#wa-vor').onclick = () => zeige(art, versatz-1);
+  const leer = $('#wa-leergewicht');
+  if(leer) leer.onclick = () => leergewichtForm(w);
+  app.querySelectorAll('[data-stockkarte]').forEach(b=>b.onclick=()=>go('colony', {colonyId:w.id, apiaryId:w.apiaryId, from:'waage', fromParams:{volkId:w.id, waageId:undefined, waageArt:art, waageVersatz:versatz, from:nav.from, fromParams:nav.fromParams, restoreScrollY:window.scrollY}}));
   const bearb = $('#wa-bearbeiten');
   if(bearb) bearb.onclick = () => scaleForm(w, ()=>{ if(nav.view==='waage') renderWaage(); });
   app.querySelectorAll('[data-zeitraum]').forEach(b=>b.onclick=()=>zeitraumForm(d.zeitraeume.find(z=>z.id===b.dataset.zeitraum)));
+}
+
+/* ---------- Auswertung eines Volks ---------- */
+const trachtText = (t) => `Tracht ${t.laeuft ? 'läuft seit '+tagKurz(t.von) : tagKurz(t.von)+' – '+tagKurz(t.bis)}: <strong>${kgDiff(t.kg)} kg</strong> an ${t.trachttage} Trachttagen`;
+const MONATE_LANG = ['Januar','Februar','März','April','Mai','Juni','Juli','August','September','Oktober','November','Dezember'];
+function waageAuswertung(w, a) {
+  const zeile = (titel, text, zusatz='') => `<li class="card"><div class="card-main"><div class="muted small">${titel}</div><div class="wa-text">${text}</div></div>${zusatz}</li>`;
+  const karten = [];
+  const f = w.futter;   /* Stand heute, unabhaengig vom gewaehlten Zeitraum */
+  for(const x of [...a.auffaellig].reverse()) karten.push(zeile(tsText(x.ts),
+    `${x.art==='schwarm' ? '🐝 <strong>Schwarmverdacht:</strong> ' : '❓ '}plötzlich <strong>${kgDiff(x.kg)} kg</strong>, ohne Eintrag in der Stockkarte`,
+    w.apiaryId ? '<button class="btn btn-ghost btn-sm" data-stockkarte>Stockkarte</button>' : ''));
+  for(const t of [...a.trachten].reverse()) karten.push(zeile(t.laeuft ? '🌼 läuft gerade' : '🌼 beendet', `${trachtText(t)}<br>Bester Tag ${kgDiff(t.besterKg)} kg am ${tagKurz(t.besterTag)}`));
+  const futter = !f ? '' : `<h2 class="section-h">Futter heute</h2><ul class="card-list">${zeile('🍬 Verbrauch und Vorrat', [
+      f.verbrauch ? `Verbrauch der letzten 4 Wochen: <strong>${KG(f.verbrauch*30)} kg im Monat</strong> (${KG(f.verbrauch*1000,0)} g am Tag)` : w.tracht ? 'Kein Verbrauch, die Tracht läuft.' : 'Verbrauch: noch zu wenige Tage mit Messwerten.',
+      f.vorrat!=null ? `Vorrat etwa <strong>${KG(f.vorrat)} kg</strong>${f.reichtBis ? `, reicht bei gleichem Verbrauch bis ${fmtDate(f.reichtBis)}.${[9,10,11,0,1].includes(new Date().getMonth()) ? ' Mit Brut ab Februar steigt der Verbrauch.' : ''}` : ''}` : f.leerGewicht ? 'Vorrat: zurzeit kein Gewicht.' : 'Für den Vorrat fehlt das Leergewicht.'].join('<br>'),
+    w.apiaryId ? `<button class="btn btn-ghost btn-sm" id="wa-leergewicht">Leergewicht</button>` : '')}</ul>`;
+  const s = a.saison;
+  if(!s.tage && !a.monate.length && !karten.length) return futter;
+  return `${futter}<h2 class="section-h">Auswertung ${a.jahr}</h2>
+    ${s.tage ? `<div class="wa-kacheln">
+      <div class="wa-kachel"><span>Saison</span><strong>${kgDiff(s.kg)} kg</strong><small>März – Sept.</small></div>
+      <div class="wa-kachel"><span>Trachttage</span><strong>${s.trachttage}</strong><small>ab 0,5 kg</small></div>
+      <div class="wa-kachel"><span>Bester Tag</span><strong>${s.besterKg>0?kgDiff(s.besterKg)+' kg':'–'}</strong><small>${s.besterKg>0?tagKurz(s.besterTag):''}</small></div></div>` : ''}
+    ${karten.length ? `<ul class="card-list">${karten.join('')}</ul>` : ''}
+    ${a.monate.length ? `<details class="wa-details"><summary>Zuwachs und Verbrauch je Monat</summary><div class="table-wrap"><table class="data-table data-table-compact wa-tabelle">
+      <thead><tr><th>Monat</th><th class="num">kg</th><th class="num">Tage mit Daten</th></tr></thead>
+      <tbody>${a.monate.map(m=>`<tr><th scope="row">${MONATE_LANG[m.monat-1]}</th><td class="num${m.kg<=-0.5?' wa-minus':''}">${kgDiff(m.kg)}</td><td class="num">${m.tage}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
+    <p class="muted small">Ernte, Honigräume, Futter und andere Sprünge sind herausgerechnet, der Zuwachs des Tages bleibt.</p>`;
+}
+function leergewichtForm(w) {
+  openModal('Leergewicht', `
+    <p class="muted">${esc(w.name)}: Was wiegt die Beute ohne Futter, also Kästen, Deckel, Waben und Bienen? Nach einem Umbau (Zarge dazu oder weg) bitte anpassen. Leer lassen schaltet die Berechnung ab.</p>
+    ${field('Leergewicht (kg)','leerGewicht',w.futter?.leerGewicht??'',false,'number')}`,
+    async(data, close)=>{
+      const v = String(data.leerGewicht||'').trim();
+      if(v && !(parseFloat(v)>0 && parseFloat(v)<200)) return alert('Bitte ein Gewicht zwischen 0 und 200 kg eingeben.');
+      await api('PUT', './api/colonies/'+w.id, {leerGewicht:v});
+      close(); if(nav.view==='waage') renderWaage();
+    });
 }
 
 function zeitraumForm(z) {
@@ -7658,7 +7715,7 @@ function waageKurve(ziel, o) {
 }
 function waageBalken(ziel, o) {
   o = {...o, hoehe:150};
-  const tage = o.tage.filter(t=>t.diff!=null && !t.eingriff);
+  const tage = o.tage.filter(t=>t.diff!=null);
   let min = Math.min(0, ...tage.map(t=>t.diff)), max = Math.max(0, ...tage.map(t=>t.diff));
   if(max-min<1) { if(-min>max) min = max-1; else max = min+1; }
   const {breite, x, y, zeichne} = diagrammRahmen(ziel, o, min, max);
