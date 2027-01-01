@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const APP_VERSION = 'v3.0.04';
+const APP_VERSION = 'v3.0.05';
 const BACKUP_GRACE_DAYS_FRONTEND = 3; // muss zu BACKUP_GRACE_DAYS in server.py passen
 
 /* Baut eine URL zum Setup-Portal (Backup-/Update-Seite). Laeuft das Portal
@@ -7380,6 +7380,9 @@ const waageVoelker = (w) => w.zeitraeume.filter(z=>!z.toTs);
 const waageVolkText = (w) => waageVoelker(w).map(z=>[z.colonyName, z.apiaryName].filter(Boolean).join(' · ')).join(' / ');
 
 const waageHinweise = (x) => x.hinweise.map(h=>`<div class="wa-fehler">⚠ ${esc(h)}</div>`).join('');
+/* Abrufabstand [Minuten, Text], wie WAAGEN_INTERVALLE_MIN in server.py */
+const WAAGEN_INTERVALLE = [[15,'15 Minuten'],[30,'30 Minuten'],[45,'45 Minuten'],[60,'1 Stunde'],
+  ...[2,3,4,6,8,12,24].map(h=>[h*60, h+' Stunden'])];
 /* Waagentypen [Wert, Name, Hilfe zur Adresse]. Abruf und Grenzwerte je Typ: WAAGENTYPEN in server.py */
 const WAAGEN_TYPEN = [['beelogger', 'Beelogger', 'beelogger-Seite der einzelnen Waage, z. B. https://…/beeloggerD1_1/beelogger_show.php.']];
 
@@ -8470,7 +8473,10 @@ async function renderSettings() {
       <button class="btn btn-ghost block" id="add-apiary" style="margin-top:.5rem">+ Standort anlegen</button>`)}
     ${settingsSection('waagen','Stockwaagen',`
       <p class="muted">Eintragen, ändern und löschen: alles auf der Seite „Waagen“.</p>
-      <button class="btn btn-ghost block" id="settings-waagen">⚖️ Waagen öffnen</button>`)}
+      <button class="btn btn-ghost block" id="settings-waagen">⚖️ Waagen öffnen</button>
+      <label class="lbl" for="waagen-intervall">Waagen abrufen alle …</label>
+      <select class="inp" id="waagen-intervall">${WAAGEN_INTERVALLE.map(([m,t])=>`<option value="${m}">${t}</option>`).join('')}</select>
+      <p class="muted" style="font-size:.8rem;margin-top:.3rem">So oft holt BeeTown neue Messwerte vom Server der Waagen. Wie oft die Waagen selbst messen und senden, ändert sich dadurch nicht. Kürzer als ihr Sendeabstand bringt nichts.</p>`)}
     ${settingsSection('beuten','Beuten &amp; Gewichte',`
       <p class="muted">Was wiegen Boden, Zargen, Deckel und Rähmchen? Daraus entstehen Standardsetups und das Leergewicht je Volk.</p>
       <button class="btn btn-ghost block" id="settings-beuten">📦 Beuten &amp; Gewichte öffnen</button>`)}
@@ -8781,6 +8787,8 @@ async function renderSettings() {
     if(bkP) bkP.value = s.bkPrefix !== undefined ? s.bkPrefix : 'BK';
     const vktpr = document.getElementById('vk-tiles-per-row');
     if(vktpr) vktpr.value = s.vkTilesPerRow || 'auto';
+    const wai = document.getElementById('waagen-intervall');
+    if(wai) wai.value = WAAGEN_INTERVALLE.some(([m])=>String(m)===s.waagenIntervall) ? s.waagenIntervall : '60';
     const lel = document.getElementById('last-entries-limit');
     if(lel) lel.value = s.lastEntriesLimit || '90';
     const dsd = document.getElementById('demaree-show-days');
@@ -8946,6 +8954,8 @@ async function renderSettings() {
     if(bkPEl) payload.bkPrefix=bkPEl.value.trim();
     const vktprEl=document.getElementById('vk-tiles-per-row');
     if(vktprEl) payload.vkTilesPerRow=vktprEl.value;
+    const waiEl=document.getElementById('waagen-intervall');
+    if(waiEl) payload.waagenIntervall=waiEl.value;
     const lelEl=document.getElementById('last-entries-limit');
     if(zahlFeld(lelEl)) payload.lastEntriesLimit=lelEl.value;
     const dsdEl=document.getElementById('demaree-show-days');

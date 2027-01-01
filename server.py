@@ -1043,13 +1043,15 @@ def _fotos_aufraeumen_schleife():
 # ---------------------------------------------------------------------------
 # Stockwaagen: Abruf der beelogger-Webseite, Archiv und Auswertung (seit v2.9.88)
 # ---------------------------------------------------------------------------
-WAAGEN_INTERVALL_S = 3600
+WAAGEN_INTERVALLE_MIN = (15, 30, 45, 60, 120, 180, 240, 360, 480, 720, 1440)   # wie WAAGEN_INTERVALLE in app.js
+WAAGEN_INTERVALL_MIN = 60       # Vorgabe, Einstellung "waagenIntervall" (Minuten)
 WAAGEN_TIMEOUT_S = 9            # hoechstens drei Abrufe je Waage, die App wartet 30 s
 WAAGEN_MAX_BYTES = 64 << 20
 WAAGEN_ANSICHTEN = ("week.csv", "month.csv", "beelogger.csv")
 KURZER_ZEITRAUM_S = 3600        # so lange gilt eine Zuordnung als Vertipper
 _waagen_status = {}             # Waagen-ID -> {"zeit","fehler"}, nur im Speicher
 _waagen_lock = threading.Lock()
+_waagen_takt = threading.Event()   # Einstellungen geaendert: Wartezeit neu berechnen
 WAAGE_ZEILE_RE = re.compile(r'"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d,([^"\\]*)\\n"')
 WAAGE_LABELS_RE = re.compile(r'^\s*labels:\s*(\[.*?\]),\s*$', re.M)
 
@@ -1223,11 +1225,32 @@ def waagen_abrufen(nur=None, entsperren=None):
         return neu
 
 
+def waagen_intervall_s():
+    """Abrufabstand aus den Einstellungen in Sekunden, bei fehlendem oder ungueltigem Wert die Vorgabe."""
+    try:
+        con = db()
+        try: zeile = con.execute("SELECT value FROM settings WHERE key='waagenIntervall'").fetchone()
+        finally: con.close()
+        minuten = int(zeile["value"]) if zeile else WAAGEN_INTERVALL_MIN
+    except (sqlite3.Error, TypeError, ValueError): minuten = WAAGEN_INTERVALL_MIN
+    return 60 * (minuten if minuten in WAAGEN_INTERVALLE_MIN else WAAGEN_INTERVALL_MIN)
+
+
+def waagen_warten(beginn):
+    """Wartet bis zum naechsten Abruf, gerechnet ab beginn (time.monotonic). Ein geaendertes Intervall gilt sofort."""
+    while True:
+        _waagen_takt.clear()       # vor dem Lesen, sonst ginge eine Aenderung dazwischen verloren
+        rest = beginn + waagen_intervall_s() - time.monotonic()
+        if rest <= 0: return
+        _waagen_takt.wait(rest)
+
+
 def _waagen_schleife():
     while True:
+        beginn = time.monotonic()
         try: waagen_abrufen()
         except Exception: traceback.print_exc(file=sys.stderr)
-        time.sleep(WAAGEN_INTERVALL_S)
+        waagen_warten(beginn)
 
 
 def zeitraeume_abgleichen(con):
@@ -2619,6 +2642,7 @@ class Handler(BaseHTTPRequestHandler):
                     con2.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",(k,str(v)))
                 con2.commit()
             finally: con2.close()
+            if "waagenIntervall" in body2: _waagen_takt.set()
             return self._json({"ok":True})
         if path=="/api/druckseite":
             if int(self.headers.get("Content-Length",0) or 0)>DRUCK_MAX_BYTES:
@@ -3218,6 +3242,7 @@ class Handler(BaseHTTPRequestHandler):
         if "hive_parts" not in body: beuten_anlegen(con)   # Backups vor v3.0.01 kennen noch keine Beuten
         zeitraeume_abgleichen(con)   # Backups vor v2.9.88 kennen noch keine Zeitraeume
         con.commit()
+        _waagen_takt.set()
         verwaiste_fotos_zurueckholen(referenced_photo_ids(con))
         self._json({"ok":True,"fotosDefekt":fotos_defekt})
 
